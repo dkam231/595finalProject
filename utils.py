@@ -142,6 +142,21 @@ def load_config(path: str | Path = "config.yaml", seed: int | None = None,
     if output:
         p = Path(output).expanduser()
         cfg["paths"]["artifacts"] = str(p if p.is_absolute() else ROOT / p)
+    templates = cfg["models"].get("chat_template_kwargs", {})
+    if not isinstance(templates, dict) or any(
+            family not in {"qwen", "phi", "llama"} or not isinstance(values, dict)
+            for family, values in templates.items()):
+        raise ValueError("models.chat_template_kwargs must map model families to dictionaries")
+    for values in templates.values():
+        if "enable_thinking" in values and not isinstance(values["enable_thinking"], bool):
+            raise ValueError("enable_thinking must be a YAML boolean (true or false)")
+    if cfg["models"].get("require_gpu", False):
+        if not str(cfg["models"]["device"]).startswith("cuda"):
+            raise ValueError("models.require_gpu requires models.device: cuda")
+        if cfg["models"]["gguf"]["n_gpu_layers"] != -1:
+            raise ValueError("models.require_gpu requires models.gguf.n_gpu_layers: -1 (all layers)")
+        if not str(cfg["detectors"]["device"]).startswith("cuda"):
+            raise ValueError("models.require_gpu requires detectors.device: cuda")
     if cfg["retrieval"]["top_k"] < 1 or cfg["generation"]["max_new_tokens"] < 1:
         raise ValueError("top_k and max_new_tokens must be positive")
     if not 0 <= cfg["detectors"]["hhem_threshold"] <= 1:

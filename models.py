@@ -75,6 +75,7 @@ class LocalGGUFServer:
     """
     def __init__(self, checkpoint: dict, cfg: dict, backend: dict):
         self.checkpoint, self.cfg, self.backend = checkpoint, cfg, backend
+        self.template_kwargs = dict(cfg["models"].get("chat_template_kwargs", {}).get(checkpoint.get("family"), {}))
         self.process = self.log_stream = None
         self.endpoint = None
         self.session = {}
@@ -114,7 +115,11 @@ class LocalGGUFServer:
                    "--ctx-size", str(opts["n_ctx"]), "--n-gpu-layers", layers,
                    "--threads", str(opts["n_threads"]), "--threads-batch", str(opts["n_threads"]),
                    "--jinja", "--no-webui", "--no-context-shift", "--reasoning-format", "none"]
+        thinking = self.template_kwargs.get("enable_thinking")
+        if thinking is not None:
+            command += ["--reasoning", "on" if thinking else "off"]
         self.session = {"backend": self.backend, "checkpoint": self.checkpoint["path"],
+                        "chat_template_kwargs": self.template_kwargs,
                         "command": command, "log": name, "status": "starting"}
         atexit.register(self.close)
         if threading.current_thread() is threading.main_thread():
@@ -135,6 +140,14 @@ class LocalGGUFServer:
                         props = self.request("/props", timeout=2)
                         if Path(props.get("model_path", "")).resolve() != Path(self.checkpoint["path"]).resolve():
                             raise ValueError("Local port belongs to a different model; refusing inference")
+                        if self.cfg["models"].get("require_gpu", False):
+                            diagnostics = Path(name).read_text(errors="replace")
+                            offload = re.findall(r"offloaded (\d+)/(\d+) layers to GPU", diagnostics)
+                            if not offload or int(offload[-1][0]) != int(offload[-1][1]) or int(offload[-1][1]) == 0:
+                                raise ValueError("GPU-only inference requires confirmed full layer offload; "
+                                                   f"inspect {name}. No CPU fallback is permitted.")
+                            self.session["gpu_layers"] = {"offloaded": int(offload[-1][0]),
+                                                          "total": int(offload[-1][1])}
                         self.session.update(status="ready", load_latency_s=time.perf_counter() - started)
                         write_json(self.session_path, self.session)
                         return
@@ -151,13 +164,16 @@ class LocalGGUFServer:
                                temperature: float, seed: int) -> dict:
         if self.process is None or self.process.poll() is not None:
             raise RuntimeError("Owned native backend process is not running")
-        prompt = self.request("/apply-template", {"messages": messages})["prompt"]
+        template_request = {"messages": messages, "reasoning_format": "none"}
+        if self.template_kwargs:
+            template_request["chat_template_kwargs"] = self.template_kwargs
+        prompt = self.request("/apply-template", template_request)["prompt"]
         tokens = self.request("/tokenize", {"content": prompt, "add_special": True, "parse_special": True})["tokens"]
         if len(tokens) + max_tokens > self.cfg["models"]["gguf"]["n_ctx"]:
             raise ValueError("Prompt plus output budget exceeds context; reduce passage length/top_k or output budget")
-        return self.request("/v1/chat/completions", {"messages": messages, "max_tokens": max_tokens,
+        return self.request("/v1/chat/completions", {**template_request, "max_tokens": max_tokens,
                             "temperature": temperature, "seed": seed, "stream": False,
-                            "cache_prompt": False, "reasoning_format": "none"})
+                            "cache_prompt": False})
 
     def _terminate(self, signum: int, frame: object) -> None:
         self.close()
@@ -278,6 +294,7 @@ def hardware() -> dict:
 class LocalLLM:
     def __init__(self, checkpoint: dict, cfg: dict, cache: bool = True):
         self.checkpoint, self.cfg, self.use_cache = checkpoint, cfg, cache
+        self.template_kwargs = dict(cfg["models"].get("chat_template_kwargs", {}).get(checkpoint.get("family"), {}))
         self.model = self.tokenizer = None
         self.backend_info = resolve_gguf_backend(cfg) if checkpoint["backend"] == "gguf" else {"kind": "hf"}
         self.hardware = hardware()
@@ -296,6 +313,10 @@ class LocalLLM:
             return
         cp, settings = self.checkpoint, self.cfg["models"]
         if cp["backend"] == "gguf":
+            if settings.get("require_gpu", False):
+                if settings["gguf"]["n_gpu_layers"] != -1:
+                    raise RuntimeError("GPU-only GGUF inference requires n_gpu_layers: -1")
+                check_gguf_runtime(self.cfg, require_gpu=True)
             if self.backend_info["kind"] == "server":
                 self.model = LocalGGUFServer(cp, self.cfg, self.backend_info)
                 try:
@@ -305,6 +326,9 @@ class LocalLLM:
                     self.model = None
                     raise
             else:
+                if self.template_kwargs:
+                    raise ValueError("Configured chat_template_kwargs require the native llama-server "
+                                     "for GGUF inference; set models.gguf.backend: server.")
                 from llama_cpp import Llama
                 options = {key: settings["gguf"][key] for key in ("n_ctx", "n_gpu_layers", "n_threads")}
                 self.model = Llama(model_path=cp["path"], **options,
@@ -313,6 +337,9 @@ class LocalLLM:
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
             device = settings["device"]
+            if settings.get("require_gpu", False) and (
+                    not str(device).startswith("cuda") or not torch.cuda.is_available()):
+                raise RuntimeError("GPU-only HF inference requires a CUDA device; no CPU fallback is permitted")
             if device == "auto":
                 device = "cuda" if torch.cuda.is_available() else "cpu"
             kwargs = {"local_files_only": True, "trust_remote_code": settings["trust_local_code"]}
@@ -326,7 +353,8 @@ class LocalLLM:
     def generate(self, prompt: str, system_prompt: str | None = None,
                  max_new_tokens: int = 1024, temperature: float = 0.0, seed: int = 542,
                  cache_context: dict | None = None) -> dict:
-        settings = {"max_new_tokens": max_new_tokens, "temperature": temperature, "seed": seed}
+        settings = {"max_new_tokens": max_new_tokens, "temperature": temperature, "seed": seed,
+                    "chat_template_kwargs": self.template_kwargs}
         key = stable_hash({"model": self.checkpoint, "prompt": prompt, "system": system_prompt,
                            "settings": settings, "context": cache_context,
                            "loader": self.cfg["models"], "versions": self.backend_versions,
@@ -364,7 +392,8 @@ class LocalLLM:
                     torch.cuda.manual_seed_all(seed)
                 torch.use_deterministic_algorithms(True, warn_only=True)
                 text_prompt = self.tokenizer.apply_chat_template(messages, tokenize=False,
-                                                                 add_generation_prompt=True)
+                                                                 add_generation_prompt=True,
+                                                                 **self.template_kwargs)
                 batch = self.tokenizer(text_prompt, return_tensors="pt", add_special_tokens=False).to(self.model.device)
                 input_tokens = batch["input_ids"].shape[1]
                 context = getattr(self.model.config, "max_position_embeddings", None)

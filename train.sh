@@ -27,7 +27,7 @@ Uses existing local models/raw data; performs no installs or downloads.
 
 Options:
   --model qwen|phi|llama|all   Model family (default: all three)
-  --limit N|all               Selected records including exclusions (default: 10)
+  --limit N|all               Selected records including exclusions (default: all)
   --output ROOT               Parent of numbered runs (default: artifacts/runs)
   --resume run_NNNN           Continue a named run with its SAVED settings
   --config PATH              Source YAML for NEW runs (default: config.yaml)

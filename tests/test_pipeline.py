@@ -1,4 +1,4 @@
-"""CPU unit/contract tests with fake inference. Not executed during implementation.
+"""CPU unit/contract tests with fake inference.
 
 Run on the server: python -m pytest -q. No downloaded weights or network required.
 """
@@ -117,6 +117,13 @@ def test_inference_contract_and_cache(cfg, monkeypatch):
     assert cached["cache_hit"] and cached["cache_key"] == result["cache_key"]
     changed = llm.generate("Question", cache_context={"id": "q1", "dataset_version": "v2"})
     assert changed["cache_key"] != result["cache_key"]
+    initial_thinking = cfg["models"]["chat_template_kwargs"]["qwen"]["enable_thinking"]
+    assert result["settings"]["chat_template_kwargs"] == {"enable_thinking": initial_thinking}
+    cfg["models"]["chat_template_kwargs"]["qwen"]["enable_thinking"] = not initial_thinking
+    thinking_llm = LocalLLM(llm.checkpoint, cfg)
+    thinking = thinking_llm.generate("Question", cache_context={"id": "q1", "dataset_version": "v1"})
+    assert thinking["cache_key"] != result["cache_key"] and not thinking["cache_hit"]
+    assert thinking["settings"]["chat_template_kwargs"] == {"enable_thinking": not initial_thinking}
 
 
 def test_native_backend_selection_without_python_bindings(cfg, tmp_path, monkeypatch):
@@ -138,8 +145,10 @@ def test_native_backend_selection_without_python_bindings(cfg, tmp_path, monkeyp
         resolve_gguf_backend(cfg)
 
 
-def test_native_chat_context_budget_and_request_contract(cfg, monkeypatch):
+@pytest.mark.parametrize("thinking", [False, True])
+def test_native_chat_context_budget_and_request_contract(cfg, monkeypatch, thinking):
     from models import LocalGGUFServer
+    cfg["models"]["chat_template_kwargs"]["qwen"]["enable_thinking"] = thinking
     server = LocalGGUFServer({"path": "/fake/qwen.gguf", "family": "qwen"}, cfg, {"path": "/fake/server"})
     server.process = SimpleNamespace(poll=lambda: None)
     calls = []
@@ -155,6 +164,14 @@ def test_native_chat_context_budget_and_request_contract(cfg, monkeypatch):
     assert response["choices"][0]["message"]["content"] == "110"
     assert calls[-1][0] == "/v1/chat/completions"
     assert calls[-1][1]["cache_prompt"] is False and calls[-1][1]["seed"] == 542
+    assert calls[0][1]["chat_template_kwargs"] == {"enable_thinking": thinking}
+    assert calls[-1][1]["chat_template_kwargs"] == calls[0][1]["chat_template_kwargs"]
+    # Other families keep their own templates; Qwen's switch must not leak to Phi.
+    phi = LocalGGUFServer({"path": "/fake/phi.gguf", "family": "phi"}, cfg, {"path": "/fake/server"})
+    phi.process = SimpleNamespace(poll=lambda: None)
+    monkeypatch.setattr(phi, "request", fake_request)
+    phi.create_chat_completion([], 10, 0.0, 542)
+    assert "chat_template_kwargs" not in calls[-1][1]
     cfg["models"]["gguf"]["n_ctx"] = 8
     with pytest.raises(ValueError, match="exceeds context"):
         server.create_chat_completion([], 10, 0.0, 542)
@@ -171,6 +188,53 @@ def test_native_process_cleanup_without_starting_a_process(cfg, monkeypatch):
     server.close()
     assert killed == [(999999, signal.SIGTERM)] and waited == [10]
     assert server.process is None
+
+
+def test_required_gpu_refuses_cpu_before_loading(cfg, monkeypatch):
+    monkeypatch.setattr("models.hardware", lambda: {"cuda_available": False})
+    monkeypatch.setattr("models.resolve_gguf_backend", lambda cfg: {"kind": "server", "path": "/fake/server"})
+    llm = LocalLLM({"path": "/fake/llama.gguf", "backend": "gguf", "family": "llama", "identity": "abc"}, cfg)
+    def missing_gpu(*args, **kwargs):
+        assert kwargs["require_gpu"] is True
+        raise RuntimeError("no CUDA device")
+    monkeypatch.setattr("models.check_gguf_runtime", missing_gpu)
+    with pytest.raises(RuntimeError, match="no CUDA device"):
+        llm.load()
+    assert llm.model is None
+    cfg["models"]["gguf"]["n_gpu_layers"] = 1
+    with pytest.raises(RuntimeError, match="n_gpu_layers"):
+        llm.load()
+
+
+@pytest.mark.parametrize("offloaded", [32, 33])
+def test_native_verifies_full_gpu_offload(cfg, tmp_path, monkeypatch, offloaded):
+    from contextlib import nullcontext
+    from models import LocalGGUFServer
+    monkeypatch.setenv("FINANCIAL_BACKEND_LOG_DIR", str(tmp_path))
+    monkeypatch.setattr("models.os.killpg", lambda *args: None)
+    probe = SimpleNamespace(bind=lambda address: None, getsockname=lambda: ("127.0.0.1", 12345))
+    monkeypatch.setattr("models.socket.socket", lambda: nullcontext(probe))
+    commands = []
+    def fake_popen(command, **kwargs):
+        commands.append(command)
+        kwargs["stdout"].write(f"load_tensors: offloaded {offloaded}/33 layers to GPU\n")
+        kwargs["stdout"].flush()
+        return SimpleNamespace(pid=999999, poll=lambda: None, wait=lambda timeout: None)
+    monkeypatch.setattr("models.subprocess.Popen", fake_popen)
+    server = LocalGGUFServer({"path": "/fake/qwen.gguf", "family": "qwen"}, cfg, {"path": "/fake/server"})
+    monkeypatch.setattr(server, "request", lambda path, **kwargs:
+                        {"status": "ok"} if path == "/health" else {"model_path": "/fake/qwen.gguf"})
+    try:
+        if offloaded == 33:
+            server.start()
+            assert server.session["gpu_layers"] == {"offloaded": 33, "total": 33}
+        else:
+            with pytest.raises(ValueError, match="full layer offload"):
+                server.start()
+        command = commands[0]
+        assert command[command.index("--reasoning") + 1] == "on"
+    finally:
+        server.close()
 
 
 def test_schema_and_gold_separation(cfg):

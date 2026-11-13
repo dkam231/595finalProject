@@ -71,7 +71,13 @@ class Retriever:
             import faiss
             from sentence_transformers import SentenceTransformer
             from models import describe
-            self.embedder = SentenceTransformer(str(embedding), local_files_only=True, device="cpu")
+            device = self.cfg["retrieval"].get("device", "cpu")
+            if self.cfg["models"].get("require_gpu", False):
+                import torch
+                if not str(device).startswith("cuda") or not torch.cuda.is_available():
+                    raise RuntimeError("GPU-only embedding inference requires retrieval.device: cuda "
+                                       "and a visible CUDA device")
+            self.embedder = SentenceTransformer(str(embedding), local_files_only=True, device=device)
             self.identity = stable_hash([self.identity, describe(embedding, "hf")["identity"]])
             vectors_path = self.index_dir / (self.identity + ".npy")
             vectors = (np.load(vectors_path, allow_pickle=False) if vectors_path.exists() else

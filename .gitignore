@@ -1,0 +1,22 @@
+__pycache__/
+.pytest_cache/
+.venv/
+*.pyc
+data/raw/*
+data/processed/*
+artifacts/
+
+# Local environments and credentials.
+venv/
+env/
+.env
+.env.*
+!.env.example
+.ipynb_checkpoints/
+
+# Downloaded model weights and local model caches.
+models/
+*.gguf
+*.safetensors
+*.pt
+*.pth

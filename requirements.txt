@@ -1,0 +1,14 @@
+# Install in a server environment; nothing is installed by writing this file.
+PyYAML>=6.0,<7
+numpy>=1.26,<3
+scipy>=1.12,<2
+scikit-learn>=1.4,<2
+matplotlib>=3.8,<4
+pytest>=8,<10
+tqdm>=4.66,<5
+# GGUF auto mode reuses the existing native llama-server (no Python binding needed).
+# Optional alternative backend: llama-cpp-python (CPU/CUDA build; see README).
+# Optional HF models / detector backend; install separately as needed:
+# torch, transformers, accelerate, sentencepiece, lettucedetect
+# Optional dense retrieval: sentence-transformers, faiss-cpu
+# Optional notebook interface: notebook, ipykernel (baseline_summary.ipynb).

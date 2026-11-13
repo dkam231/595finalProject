@@ -57,22 +57,6 @@ class FakeLLM:
         pass
 
 
-class FakeRetriever:
-    def search(self, *args, **kwargs):
-        return [sample_doc()]
-
-
-class FakeDetector:
-    path = "/fake/local/lettuce"
-    def __init__(self, triggers=(True, True, True)):
-        self.triggers, self.count = triggers, 0
-    def detect(self, *args, **kwargs):
-        trigger = self.triggers[min(self.count, len(self.triggers) - 1)]
-        self.count += 1
-        return {"status": "ok", "trigger": trigger, "spans": [{"text": "110", "confidence": .9}] if trigger else [],
-                "latency_s": .001}
-
-
 def test_external_model_paths(cfg, tmp_path, monkeypatch):
     external = tmp_path / "external"
     external.mkdir()
@@ -263,22 +247,6 @@ def test_temporal_filter_and_retrieval(cfg):
     assert r.search(ex["question"], ex, top_k=1) == result
 
 
-def test_lettuce_adapter_uses_spans_without_loading(cfg, monkeypatch):
-    from detectors import LettuceDetector
-    monkeypatch.setattr("detectors.detector_path", lambda *args: "/fake/lettuce")
-    detector = LettuceDetector(cfg)
-    calls = []
-    class Stub:
-        def predict(self, **kwargs):
-            calls.append(kwargs)
-            return [{"text": "wrong", "start": 0, "end": 5, "confidence": .9},
-                    {"text": "weak", "start": 6, "end": 10, "confidence": .6}]
-    detector.model = Stub()
-    out = detector.detect("Question?", "wrong weak", [sample_doc()])
-    assert out["trigger"] and len(out["spans"]) == 1
-    assert calls[0]["output_format"] == "spans" and calls[0]["context"] == [sample_doc()["text"]]
-
-
 def test_hhem_direction(cfg, monkeypatch):
     from detectors import HHEMDetector
     monkeypatch.setattr("detectors.detector_path", lambda *args: None)
@@ -287,27 +255,32 @@ def test_hhem_direction(cfg, monkeypatch):
     # A separate real-checkpoint smoke run is still needed to verify model.predict.
 
 
-def test_guard_limit_no_trigger_and_missing(cfg):
-    llm, detector = FakeLLM(), FakeDetector()
-    runner = ResearchSystems(llm, FakeRetriever(), detector, cfg)
-    out = runner.run("guarded", sample_example(), [sample_doc()])
-    assert out["correction_iterations"] == 2 and detector.count == 3
-    assert len(out["generations"]) == 3 and out["acceptance"] == "correction_limit_reached"
-    runner.detector = FakeDetector((False,))
-    clean = runner.run("guarded", sample_example(), [sample_doc()])
-    assert len(clean["generations"]) == 1 and clean["final"] == clean["initial"]
-    runner.detector = None
-    unavailable = runner.run("guarded", sample_example(), [sample_doc()])
-    assert unavailable["status"] == "unavailable" and unavailable["llm_calls"] == 0
-
-
 def test_multiagent_structure_and_aggregation(cfg):
     llm = FakeLLM()
-    runner = ResearchSystems(llm, FakeRetriever(), None, cfg)
+    runner = ResearchSystems(llm, cfg)
     out = runner.run("multiagent", sample_example(), [sample_doc()])
     assert [s["role"] for s in out["specialists"]] == ["technical", "sentiment", "financial"]
     assert out["llm_calls"] == 4 and "SPECIALIST REPORTS" in llm.calls[-1]
     assert "original evidence" in llm.calls[-1] and out["status"] == "ok"
+
+
+def test_removed_guarded_system_is_rejected(cfg):
+    from main import parser
+    with pytest.raises(SystemExit) as exc:
+        parser().parse_args(["run", "--system", "guarded"])
+    assert exc.value.code == 2
+    llm = FakeLLM()
+    with pytest.raises(ValueError, match="Unsupported system"):
+        ResearchSystems(llm, cfg).run("guarded", sample_example(), [sample_doc()])
+    assert not llm.calls
+
+
+def test_results_ignore_removed_guarded_system(cfg):
+    from evaluation import load_results
+    for system in ("baseline", "guarded", "multiagent"):
+        write_jsonl(Path(cfg["paths"]["artifacts"]) / "results" / system / "qwen/cohort.jsonl",
+                    [{"example_id": "q1", "system": system}])
+    assert {r["system"] for r in load_results(cfg, "qwen")} == {"baseline", "multiagent"}
 
 
 def test_scoring_units_periods_and_paired():
@@ -444,10 +417,11 @@ def test_mock_end_to_end(cfg, monkeypatch):
     args = SimpleNamespace(model="qwen", system="all", command="smoke", limit=1,
                            no_cache=False, retry_errors=False)
     receipts = main.run_experiments(cfg, args)
-    assert len(receipts["runs"]) == 3
+    assert len(receipts["runs"]) == 2
+    assert {r["system"] for r in receipts["runs"]} == {"baseline", "multiagent"}
     rows = evaluate(cfg, "qwen")
-    assert len(rows) == 3 and sum(r["status"] == "unavailable" for r in rows) == 1
+    assert len(rows) == 2 and all(r["status"] == "ok" for r in rows)
     assert all(r.get("exact_match") == 1 for r in rows if r["status"] == "ok")
     tables = report(cfg, "qwen")
-    assert len(tables) == 3
+    assert len(tables) == 2
     assert list((Path(cfg["paths"]["artifacts"]) / "plots").glob("*.png"))

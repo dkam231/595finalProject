@@ -1,4 +1,4 @@
-"""LettuceDetect correction and separate HHEM evaluation; local checkpoints only."""
+"""Independent HHEM evaluation of saved answers; local checkpoints only."""
 from __future__ import annotations
 
 import time
@@ -22,43 +22,6 @@ def detector_path(cfg: dict, name: str) -> str | None:
     if len(candidates) > 1:
         raise ValueError(f"Multiple {name} checkpoints found; set detectors.{name}_path")
     return candidates[0]["path"] if candidates else None
-
-
-class LettuceDetector:
-    """Use upstream token-classifier formatting and span decoding, not a causal LLM."""
-    def __init__(self, cfg: dict):
-        self.cfg, self.model = cfg, None
-        self.path = detector_path(cfg, "lettuce")
-
-    def detect(self, question: str, answer: str, documents: list[dict]) -> dict:
-        started = time.perf_counter()
-        output = {"detector": "lettuce", "checkpoint": self.path, "spans": [],
-                  "trigger": None, "threshold": self.cfg["guard"]["span_threshold"]}
-        try:
-            if not self.path:
-                return {**output, "status": "unavailable", "error": "No local LettuceDetect checkpoint",
-                        "latency_s": time.perf_counter() - started}
-            if not documents or not answer.strip():
-                return {**output, "status": "unscorable", "error": "Missing evidence or answer",
-                        "latency_s": time.perf_counter() - started}
-            if self.model is None:
-                from lettucedetect.detectors.transformer import TransformerDetector
-                self.model = TransformerDetector(model_path=self.path,
-                    max_length=self.cfg["detectors"]["max_length"],
-                    device=self.cfg["detectors"]["device"], local_files_only=True,
-                    trust_remote_code=self.cfg["detectors"]["trust_local_code"])
-            spans = self.model.predict(context=[d["text"] for d in documents], question=question,
-                                       answer=answer, output_format="spans")
-            spans = [s for s in spans if s["confidence"] >= output["threshold"]]
-            output.update(status="ok", spans=spans, trigger=bool(spans),
-                          max_span_score=max((s["confidence"] for s in spans), default=None))
-        except Exception as exc:
-            output.update(status="error", error=f"{type(exc).__name__}: {exc}")
-        output["latency_s"] = time.perf_counter() - started
-        return output
-
-    def close(self) -> None:
-        self.model = None
 
 
 class HHEMDetector:

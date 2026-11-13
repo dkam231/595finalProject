@@ -142,12 +142,8 @@ def load_config(path: str | Path = "config.yaml", seed: int | None = None,
     if output:
         p = Path(output).expanduser()
         cfg["paths"]["artifacts"] = str(p if p.is_absolute() else ROOT / p)
-    if not 0 <= cfg["guard"]["max_corrections"] <= 2:
-        raise ValueError("guard.max_corrections must be between 0 and 2 for the core study")
     if cfg["retrieval"]["top_k"] < 1 or cfg["generation"]["max_new_tokens"] < 1:
         raise ValueError("top_k and max_new_tokens must be positive")
-    if not .5 <= cfg["guard"]["span_threshold"] <= 1:
-        raise ValueError("LettuceDetect span_threshold must be between 0.5 and 1")
     if not 0 <= cfg["detectors"]["hhem_threshold"] <= 1:
         raise ValueError("hhem_threshold must be between 0 and 1")
     if cfg["evaluation"]["bootstrap_samples"] < 1:
@@ -293,7 +289,7 @@ def financial_number(value: Any) -> tuple[float, str] | None:
 def manifest(cfg: dict, extra: dict) -> dict:
     from importlib.metadata import PackageNotFoundError, version
     packages = {}
-    for name in ("numpy", "torch", "transformers", "llama-cpp-python", "lettucedetect",
+    for name in ("numpy", "torch", "transformers", "llama-cpp-python",
                  "sentence-transformers", "scikit-learn", "faiss-cpu"):
         try:
             packages[name] = version(name)

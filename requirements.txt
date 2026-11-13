@@ -9,6 +9,6 @@ tqdm>=4.66,<5
 # GGUF auto mode reuses the existing native llama-server (no Python binding needed).
 # Optional alternative backend: llama-cpp-python (CPU/CUDA build; see README).
 # Optional HF models / detector backend; install separately as needed:
-# torch, transformers, accelerate, sentencepiece, lettucedetect
+# torch, transformers, accelerate, sentencepiece
 # Optional dense retrieval: sentence-transformers, faiss-cpu
 # Optional notebook interface: notebook, ipykernel (baseline_summary.ipynb).

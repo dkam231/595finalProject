@@ -5,6 +5,9 @@ __pycache__/
 data/raw/*
 data/processed/*
 artifacts/
+*.pdf
+*.yaml
+*.yml
 
 # Local environments and credentials.
 venv/

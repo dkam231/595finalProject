@@ -217,9 +217,7 @@ def discover_checkpoints(root: str | Path, max_depth: int = 7) -> list[dict]:
 def describe(path: Path, backend: str) -> dict:
     name = str(path).lower()
     role = "llm"
-    if "lettuce" in name:
-        role = "lettuce"
-    elif "hhem" in name or "hallucination_evaluation_model" in name:
+    if "hhem" in name or "hallucination_evaluation_model" in name:
         role = "hhem"
     elif (path.is_dir() and (path / "modules.json").exists()) or "embedding" in name:
         role = "embedding"

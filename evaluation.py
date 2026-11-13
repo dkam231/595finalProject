@@ -76,7 +76,7 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 def load_results(cfg: dict, model: str = "all") -> list[dict]:
     base = Path(cfg["paths"]["artifacts"]) / "results"
     rows = []
-    for system in ("baseline", "guarded", "multiagent"):
+    for system in ("baseline", "multiagent"):
         paths = sorted((base / system).glob(f"{'*' if model == 'all' else model}/*.jsonl"))
         for path in paths:
             # Resume may append a successful retry after an error: latest per example wins.
@@ -105,7 +105,7 @@ def evaluate(cfg: dict, model: str = "all", human_labels: Path | None = None) ->
                     raise ValueError(f"Duplicate human label: {key}")
                 human[key] = label
     # Same premise for each system on an example: union of actually exposed evidence.
-    # This does not retrieve gold or feed HHEM scores back to correction.
+    # This does not retrieve gold or feed HHEM scores into generation.
     evidence = defaultdict(dict)
     for r in results:
         key = (r["cohort_id"], r["model"], r["example_id"])
@@ -124,8 +124,8 @@ def evaluate(cfg: dict, model: str = "all", human_labels: Path | None = None) ->
             prediction = final.get("parsed_answer", {}).get("answer", "")
             row = {key: r.get(key) for key in ("cohort_id", "model", "system", "example_id", "task",
                    "status", "llm_calls", "physical_llm_calls", "input_tokens", "output_tokens",
-                   "generation_latency_s", "inference_latency_s", "detector_latency_s", "observed_latency_s", "cache_hits", "retrieval_calls",
-                   "correction_iterations", "dataset_version")}
+                   "generation_latency_s", "inference_latency_s", "observed_latency_s", "cache_hits", "retrieval_calls",
+                   "dataset_version")}
             row["invalid_citation_count"] = len(r.get("invalid_citations", []))
             row["parse_status"] = final.get("parsed_answer", {}).get("parse_status")
             row["prediction"] = prediction
@@ -139,11 +139,6 @@ def evaluate(cfg: dict, model: str = "all", human_labels: Path | None = None) ->
                     score["numeric_gold_eligible"] = None
             row.update(score)
             row["period_consistent"] = period_consistency(claim_text(final), ex.get("period")) if ex and final else None
-            initial = r.get("initial")
-            if initial and ex:
-                before = score_example(initial["parsed_answer"]["answer"], ex)["exact_match"]
-                row["correction_success"] = int(before == 0 and score.get("exact_match") == 1)
-                row["correction_regression"] = int(before == 1 and score.get("exact_match") == 0)
             premise = format_evidence(sorted(evidence[(r["cohort_id"], r["model"], r["example_id"])].values(),
                                                key=lambda d: d["id"]))
             support = {"status": "unscorable", "consistency_score": None, "unsupported": None}
@@ -214,13 +209,13 @@ def report(cfg: dict, model: str = "all") -> list[dict]:
     if not path.exists():
         raise ValueError(f"Missing {path}. First run evaluate --model {model}.")
     with path.open(newline="") as stream:
-        rows = list(csv.DictReader(stream))
+        rows = [r for r in csv.DictReader(stream) if r["system"] in {"baseline", "multiagent"}]
     for r in rows:
         for k, v in list(r.items()):
             if k in {"exact_match", "numeric_absolute_error", "numeric_relative_error", "automatic_unsupported",
                      "input_tokens", "output_tokens", "llm_calls", "physical_llm_calls", "retrieval_calls",
-                     "correction_iterations", "generation_latency_s", "inference_latency_s", "detector_latency_s", "observed_latency_s", "cache_hits",
-                     "human_hallucinated", "human_factually_consistent", "correction_success", "correction_regression",
+                     "generation_latency_s", "inference_latency_s", "observed_latency_s", "cache_hits",
+                     "human_hallucinated", "human_factually_consistent",
                      "numeric_gold_eligible", "numeric_within_tolerance"}:
                 r[k] = None if v == "" else float(v) if v not in {"True", "False"} else float(v == "True")
     groups = defaultdict(list)
@@ -251,7 +246,7 @@ def report(cfg: dict, model: str = "all") -> list[dict]:
         summary["numeric_parsed_compatible_n"] = sum(r.get("numeric_status") == "scored" and r["status"] == "ok" for r in numeric)
         summary["numeric_accuracy_over_numeric_gold"] = average([r.get("numeric_within_tolerance") for r in numeric])
         for metric in ("input_tokens", "output_tokens", "llm_calls", "physical_llm_calls", "retrieval_calls",
-                       "correction_iterations", "generation_latency_s", "inference_latency_s", "detector_latency_s", "cache_hits", "correction_success", "correction_regression"):
+                       "generation_latency_s", "inference_latency_s", "cache_hits"):
             summary["mean_" + metric] = average([r.get(metric) for r in complete])
         base = groups.get((cohort, family, "baseline"), [])
         if system != "baseline" and base:

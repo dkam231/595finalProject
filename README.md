@@ -2,9 +2,9 @@
 
 ## 1. Project overview and current status
 
-This project compares three ways of answering financial questions with a frozen,
-local language model: a single answer, an answer checked and corrected with
-LettuceDetect, and three specialist analyses combined by an aggregator. The same
+This project compares two ways of answering financial questions with a frozen,
+local language model: a single answer and three specialist analyses combined
+by an aggregator. The same
 Qwen, Llama, or Phi checkpoint is used for every agent in a comparison. There is
 no training and no paid inference API.
 
@@ -24,14 +24,16 @@ context limits, and inference cost visible.
 
 Research questions:
 
-1. Does detector-triggered retrieval and revision improve correctness and support?
-2. Do specialist roles reduce errors enough to justify four generation calls?
-3. Do either strategy's gains depend on model family or financial task?
-4. How often does a correction fix an error, introduce one, or simply abstain?
+1. Do specialist roles improve correctness and evidence support?
+2. Do their gains justify four generation calls?
+3. Do the gains depend on model family or financial task?
+4. How often do either architecture's responses abstain or fail?
 
-These are hypotheses to test. A detector accepting an answer does not establish
-that the answer is correct. LettuceDetect drives C2's revisions; HHEM independently
-scores saved outputs and never drives corrections.
+These are hypotheses to test. HHEM independently scores saved outputs; its
+support score does not establish answer correctness. LettuceDetect and the
+guarded correction mode have been removed. C1 and C3 retain their existing IDs
+so historical baseline and multiagent paths remain recognizable. Source changes
+require a new numbered run; old run folders and results are preserved.
 
 ## 2. High-level architecture
 
@@ -40,10 +42,8 @@ flowchart LR
     Q[Question and temporal metadata] --> R[Shared initial evidence retrieval]
     R --> L[Same frozen local model]
     L --> C1[C1 single agent]
-    L --> C2[C2 detection and revision]
     L --> C3[C3 specialists and aggregator]
     C1 --> E[Saved traces]
-    C2 --> E
     C3 --> E
     E --> A[Answer metrics and independent HHEM]
     G[Gold labels: evaluation only] --> A
@@ -53,19 +53,6 @@ flowchart LR
 Only question metadata and source documents enter generation. Gold answers live
 in a separate prepared file; `inference_input()` constructs an allowlist of fields
 before retrieval or prompting. QA reasoning is never indexed or supplied.
-
-```mermaid
-flowchart TD
-    I[Same initial answer as C1] --> D[LettuceDetect: context, question, answer]
-    D --> S{Unsupported spans above threshold?}
-    S -- No --> K[Keep answer; support is not proven]
-    S -- Yes --> B{Fewer than two revisions?}
-    B -- No --> F[Save final answer and unresolved flags]
-    B -- Yes --> R[Retrieve using question and flagged text]
-    R --> C[Regenerate using accumulated evidence]
-    C --> D
-    D -- Missing or failed detector --> U[Explicit unavailable or detector-error status]
-```
 
 ```mermaid
 flowchart LR
@@ -130,7 +117,6 @@ parent/
         ├── results/
         │   ├── manifests/
         │   ├── baseline/<model>/<cohort>.jsonl
-        │   ├── guarded/<model>/<cohort>.jsonl
         │   ├── multiagent/<model>/<cohort>.jsonl
         │   ├── unavailable_models.jsonl
         │   └── summaries/
@@ -144,9 +130,9 @@ The eight main modules deliberately keep related operations together:
 | `main.py` | `parser`, `run_experiments`, `main` | CLI/config → command receipts, traces, manifests | Dispatches all modules; no work on import |
 | `models.py` | `discover_checkpoints`, `resolve_checkpoint`, `hardware`, `LocalLLM` | External paths and prompts → checkpoint metadata and generation dictionaries | Uses utils; used by systems through main |
 | `data.py` | `download_dataset`, `records`, `normalize_example`, `prepare_dataset`, `inference_input` | Official JSON or existing files → audited examples/documents | Uses utils; used by prepare, retrieval, main |
-| `retrieval.py` | `eligible_document`, `format_evidence`, `Retriever` | Documents, company, cutoff, query → ranked eligible passages | Uses data/utils; common input to all three systems |
-| `systems.py` | `ResearchSystems`, `deterministic_findings`, `percent_change`, `claim_text` | Public example + shared evidence → C1/C2/C3 trace | Uses model interface, retriever, detector; no gold access |
-| `detectors.py` | `detector_path`, `LettuceDetector`, `HHEMDetector` | Local checkpoint + claims/evidence → status, spans/scores | Lettuce in C2; HHEM only in evaluation |
+| `retrieval.py` | `eligible_document`, `format_evidence`, `Retriever` | Documents, company, cutoff, query → ranked eligible passages | Uses data/utils; common input to both systems |
+| `systems.py` | `ResearchSystems`, `deterministic_findings`, `percent_change`, `claim_text` | Public example + shared evidence → C1/C3 trace | Uses model interface; no gold access |
+| `detectors.py` | `detector_path`, `HHEMDetector` | Local checkpoint + claims/evidence → status/scores | HHEM only in evaluation |
 | `evaluation.py` | `score_answer`, `evaluate`, `paired_comparison`, `report` | Saved outputs + gold + optional labels → CSV, JSON, figures | Uses utils/systems; runs after generation |
 | `utils.py` | `load_config`, `financial_number`, `parse_answer`, JSONL helpers, `manifest` | Config/text/data → normalized values, hashes, persistent files | Shared infrastructure |
 
@@ -161,7 +147,6 @@ detector packages are optional so data preparation does not install GPU software
 |---|---|
 | Existing GGUF models | Existing native CUDA `llama-server` (preferred); optional `llama-cpp-python` |
 | Hugging Face causal checkpoints | `torch`, `transformers`, `accelerate`, `sentencepiece` |
-| LettuceDetect | `lettucedetect` and compatible PyTorch/Transformers |
 | HHEM | PyTorch/Transformers plus local HHEM code, weights, and foundation tokenizer/config |
 | Dense retrieval | `sentence-transformers`, `faiss-cpu`, local embedding checkpoint |
 
@@ -194,7 +179,7 @@ The implementation audit found these files, without loading their weights:
 | Llama | `../models/llm/Llama-3.2-3B-Instruct/Llama-3.2-3B-Instruct-Q4_K_M.gguf` | GGUF | No |
 | Phi | `../models/llm/Phi-4-mini-reasoning/Phi-4-mini-reasoning-Q4_K_M.gguf` | GGUF | No |
 
-No LettuceDetect, HHEM or embedding checkpoint was found in the bounded audit.
+No HHEM or embedding checkpoint was found in the bounded audit.
 These are absent dependencies, not executed experiments with negative results.
 Backend compatibility, especially for the Qwen3.5 GGUF architecture/chat template,
 must be checked with the installed llama.cpp version. The code does not substitute
@@ -289,7 +274,7 @@ searches over shared software roots.
 Optional detectors/HF loading:
 
 ```bash
-python -m pip install torch transformers accelerate sentencepiece lettucedetect huggingface_hub
+python -m pip install torch transformers accelerate sentencepiece huggingface_hub
 ```
 
 For a CUDA PyTorch build, use the installation command appropriate to your
@@ -487,45 +472,19 @@ prompt, parsing status, token usage, finish reason, model path and latency are
 preserved. Reasoning models may need a larger output budget; truncation is not
 silently reported as a validated answer.
 
-## 9. LettuceDetect-guided pipeline (C2 / E1)
+## 9. Optional independent HHEM evaluation
 
-`ResearchSystems.guarded()` begins with exactly C1's prompt and model settings.
-With caching, the identical initial generation can be reused. Without caching,
-it is generated again under the same seed. The gold answer is never consulted.
+The supported generation architectures are baseline and multiagent. HHEM scores
+saved answers after generation and never participates in a correction loop.
 
-The implementation uses the upstream
-[LettuceDetect token-classifier adapter](https://github.com/KRLabsOrg/LettuceDetect/blob/main/lettucedetect/detectors/transformer.py).
-It supplies passage text, question and the answer plus brief explanation, then
-filters predicted spans by the configured threshold (initially 0.8). Thresholds
-below 0.5 are rejected. Scores describe detector outputs, not calibrated financial
-truth probabilities. The upstream implementation controls its own context chunking.
+### Download missing evaluator checkpoints later
 
-On a trigger, the retriever searches the question plus flagged text. The revision
-prompt includes previous claims, detector flags, and accumulated original evidence.
-The answer is checked again after each revision. At most two corrections are
-allowed; this means at most three generations and three detection stages. Logs
-retain all attempts, retrieved passages/scores, flags, and the stopping condition.
-
-If no spans trigger correction, the original generation is preserved. If the
-detector is missing, C2 is `unavailable` and generates no answer. Detector inference
-errors give `detector_error`, not a successful C2 result. Empty evidence is
-`unscorable`. Exhausting the correction budget can still leave unsupported spans;
-the unresolved answer and flags remain visible.
-
-Illustration only: a model claims "$120 million" when the supplied table reports
-"$100 million". A flagged span can trigger retrieval of that table and a revision
-to "$100 million". This is a possible workflow, **not an observed improvement**.
-Evaluation records fixes and regressions using the benchmark answer after the run.
-
-### Download missing detector checkpoints later
-
-Do not redownload the existing base LLMs. If you want C2 and independent HHEM,
+Do not redownload the existing base LLMs. If you want independent HHEM evaluation,
 download their missing dependencies on a network-enabled server. These explicit
 commands use the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli):
 
 ```bash
 python -m pip install huggingface_hub
-hf download KRLabsOrg/lettucedect-base-modernbert-en-v1 --local-dir ../models/detectors/lettuce
 hf download vectara/hallucination_evaluation_model --local-dir ../models/detectors/hhem
 hf download google/flan-t5-base --include config.json tokenizer.json tokenizer_config.json special_tokens_map.json spiece.model --local-dir ../models/detectors/hhem-foundation
 ```
@@ -538,7 +497,6 @@ downloads. The main CLI never runs these commands automatically.
 In the existing `detectors` section of `config.yaml`, set:
 
 ```yaml
-lettuce_path: detectors/lettuce
 hhem_path: detectors/hhem
 hhem_foundation_path: detectors/hhem-foundation
 device: cpu
@@ -613,16 +571,16 @@ checkpoint download. `mode: lexical` explicitly requests TF-IDF.
 The lexical vocabulary/IDF uses the whole gold-free corpus. Date filtering blocks
 future **document content** from prompts, but IDF statistics can reflect future
 corpus composition. If that matters to a strict historical study, build
-cutoff-specific indices as a separately documented extension. C2's extra retrieval
-is logged and is part of that treatment; C1 and C3 receive the same initial pool.
+cutoff-specific indices as a separately documented extension. C1 and C3 receive
+the same initial evidence pool.
 
 ## 12. Experiment methodology
 
-| Model checkpoint | E0 / baseline | E1 / guarded | E2 / multiagent |
-|---|---|---|---|
-| Qwen3.5-4B Q4_K_M | Implemented, unrun | Implemented; detector absent | Implemented, unrun |
-| Llama-3.2-3B-Instruct Q4_K_M | Implemented, unrun | Implemented; detector absent | Implemented, unrun |
-| Phi-4-mini-reasoning Q4_K_M | Implemented, unrun | Implemented; detector absent | Implemented, unrun |
+| Model checkpoint | E0 / baseline | E2 / multiagent |
+|---|---|---|
+| Qwen3.5-4B Q4_K_M | Implemented; inspect saved runs for results | Implemented; requires validation |
+| Llama-3.2-3B-Instruct Q4_K_M | Implemented; inspect saved runs for results | Implemented; requires validation |
+| Phi-4-mini-reasoning Q4_K_M | Implemented; inspect saved runs for results | Implemented; requires validation |
 
 Controls are the base weights, question subset, initial evidence, seed, answer
 format, generation limits and evaluator. Examples are sorted by a hash of seed
@@ -632,11 +590,11 @@ successful generations. To increase eligible coverage, inspect exclusions before
 increasing the limit. No failed example is silently removed from result files.
 
 The cohort hash includes config, package versions, source hashes, checkpoint
-identity, index identity, detector identity, selected example IDs and whether
+identity, index identity, selected example IDs and whether
 generation caching is enabled. This keeps incompatible subsets/configurations
 from being paired. The manifest also records measured hardware availability,
-outside the hash because free memory varies. Each model's three systems finish
-before the next base model is created. Baseline-only and later guarded invocations
+outside the hash because free memory varies. Each model's selected systems finish
+before the next base model is created. Baseline-only and later multiagent invocations
 pair when their recorded conditions and subset are identical.
 
 Checkpoint identities currently use local names, sizes and modification times,
@@ -644,11 +602,9 @@ not full multi-gigabyte weight checksums. For archival reproduction, record mode
 publisher revisions and cryptographic weight checksums separately. Numerical
 determinism across GPU libraries/hardware is not guaranteed by setting a seed.
 
-C2 has additional evidence access by design; improvements can reflect retrieval,
-revision, detector selection, or combinations. C3 receives source-type subsets of
-the initial pool, which may leave some specialists without evidence. Discuss these
-conditions when comparing methods. Suggested future ablations include always-on
-RAG, one versus two revisions, top-k changes, and adaptive routing. They are not
+C3 receives source-type subsets of the initial pool, which may leave some
+specialists without evidence. Discuss these conditions when comparing methods.
+Suggested future ablations include retrieval settings, top-k changes, and adaptive routing. They are not
 implemented as extra CLI systems. Do not claim their results.
 
 ## 13. Evaluation metrics and human review
@@ -669,7 +625,6 @@ reported with explicit denominators and unavailable values.
 | Latency | Mean, median, p95 observed time per completed example | Includes processing and cache effects; first generation can include model loading |
 | Tokens / LLM calls | Sum across all stages per example; logical and physical calls kept separately | Backend tokenizers differ; errors can leave token counts unknown |
 | Retrieval frequency | Fraction of completed examples with ≥1 retrieval call | Includes common initial retrieval, therefore normally 1 for all systems |
-| Correction iterations | Number of C2 regeneration attempts | Detection calls and attempted corrections are also in the traces |
 | Accuracy delta | Mean paired `EM_treatment - EM_C1` | Only compatible cohort/model/ID pairs |
 | Hallucination reduction | Negative paired change in automatic unsupported indicators | Uses only pairs with both HHEM measurements |
 | Computational overhead | Observed latency ratio to C1 on shared successful IDs; token/call totals also provided | Caches/hardware can dominate the wall-time ratio |
@@ -689,8 +644,7 @@ mismatches and failed attempts as incorrect. Error magnitudes themselves remain
 unavailable when there is no valid compatible number to compare.
 
 `exact_match_over_attempted` includes failed eligible attempts as zero. Excluded,
-invalid and entirely unavailable configurations are counted separately. A C2 run
-with no detector reports unavailable accuracy, not zero-performance evidence.
+invalid and entirely unavailable configurations are counted separately.
 Automatic support and human rates only use their measured/labeled denominators.
 Consult `selected_n`, `attempted_n`, `completed_n`, `failed_n`, `unavailable_n`,
 `hhem_scored_n` and `human_reviewed_n` together. Failures must accompany reported
@@ -707,8 +661,7 @@ answer **and its explanation**. Missing/failed evaluations remain unavailable.
 For a fixed cohort/model/example, the evaluator uses the union of evidence actually
 exposed across the saved systems, in the same sorted order for every system.
 This gives each system the same evaluation premise and does not use the answer
-key as evidence. Re-evaluate after all systems finish, since adding guarded traces
-can change that union. This evaluates support relative to available retrieved
+key as evidence. Re-evaluate after all systems finish, so that union includes evidence from all saved systems. This evaluates support relative to available retrieved
 evidence, not all true statements in the world or in the full corpus. It cannot
 recover support absent from retrieval. Official HHEM long-context handling and
 memory use still require real-model validation on your allocation.
@@ -767,7 +720,6 @@ python main.py prepare --download
 python main.py index
 python main.py smoke --model qwen --limit 10
 python main.py run --model qwen --system baseline --limit 100
-python main.py run --model qwen --system guarded --limit 100
 python main.py run --model qwen --system multiagent --limit 100
 python main.py run --model qwen --system all --limit 100
 python main.py evaluate --model qwen
@@ -790,7 +742,7 @@ only; `evaluate` and `report` are separate steps for expanded experiments.
 | `--output PATH` | All commands | Change artifacts root; data/model roots still come from config |
 | `--limit N` | run, smoke | Stable prefix of selected records, including exclusions |
 | `--model` | run, smoke, evaluate, report | qwen, llama, phi, all |
-| `--system` | run, smoke | baseline, guarded, multiagent, all |
+| `--system` | run, smoke | baseline, multiagent, all |
 | `--download` | prepare only | Explicit official data download |
 | `--no-cache` | run, smoke | Bypass generation cache and existing-result resumption |
 | `--retry-errors` | run, smoke | Retry incomplete/unavailable rows when resuming |
@@ -799,15 +751,15 @@ only; `evaluate` and `report` are separate steps for expanded experiments.
 `report --model qwen` reads `evaluation-qwen.csv`; `report` without `--model`
 reads `evaluation-all.csv`. Use the same model selector in evaluate and report.
 Missing base-model families in `--model all` are explicitly logged; a requested
-single missing family produces an error. Missing LettuceDetect is a per-C2
-unavailable result, not grounds to relabel C1 as C2.
+single missing family produces an error. The removed guarded mode is rejected
+by the CLI; --system all selects baseline and multiagent only.
 
 ## 15. Outputs, caching and failure inspection
 
 Raw experiment traces are JSONL, one record per selected example per system.
 Each stores identity, status, public inference input, final generation, all
-generation attempts, raw prompts, specialist records or detector stages, evidence
-with scores/provenance, citations, tokens, calls, corrections, cache state and
+generation attempts, raw prompts, specialist records, evidence
+with scores/provenance, citations, tokens, calls, cache state and
 timing. Excluded/invalid/unavailable rows retain their reasons and do not pretend
 to have generation measurements.
 
@@ -880,7 +832,7 @@ Remove `--limit` only after reviewing the smaller subset. Do not interpret a
 selected sample of 100 as 100 eligible/completed records without checking counts.
 
 For timing comparisons, perform a separately named run that bypasses generation
-reuse, especially reuse of C1's initial answer in C2:
+reuse:
 
 ```bash
 python main.py run --model all --system all --limit 100 --no-cache --output artifacts/timing
@@ -914,8 +866,6 @@ results. Caches improve repeatability but do not replace those records.
 | Download failure | Check GitHub connectivity/rate limits. Reuse the pinned commit. `prepare --download` resumes known files; partial files are downloaded again. |
 | Missing dataset / unknown schema | Verify the four raw paths; inspect dataset_report or the stated top-level failure; adjust explicit aliases/adapters and re-prepare. No official-schema validation was performed here. |
 | Missing financial context | Check company strings/ticker mapping, dates, unknown timestamps, zero lexical scores, and source normalization. Inspect `context_status` and provenance. |
-| LettuceDetect unavailable | Download a compatible local token-classifier checkpoint and install the upstream package; set its path. C2 otherwise remains unexecuted. |
-| LettuceDetect incompatible | Inspect its local config/model card and package API. The adapter expects upstream `TransformerDetector.predict(..., output_format='spans')`. Errors stay in stage logs. |
 | HHEM unavailable/offline failure | Supply the HHEM checkpoint, its Flan-T5 foundation config/tokenizer, and reviewed local-code setting. Verify the official `predict` interface; support metrics remain null on failure. |
 | FAISS installation failure | Set `retrieval.mode: lexical`; dense retrieval is optional and no embedding is fetched automatically. |
 | Numerical parsing looks wrong | Check units/scales in the concise answer and gold. Prose/ranges are intentionally not guessed into a scalar; use the human review export. |
@@ -959,8 +909,8 @@ by the author.
 | Eight-module implementation and CLI | Written |
 | Local checkpoint inventory | Three GGUF paths observed; none loaded |
 | FinTMMBench downloader and normalization | Raw files present; schema inspected; corrected preparation unexecuted |
-| Baseline / guarded / multi-agent execution | Unexecuted |
-| LettuceDetect / HHEM checkpoints | Missing from audited model tree |
+| Baseline / multi-agent execution | Unexecuted |
+| HHEM checkpoint | Missing from audited model tree |
 | Unit/contract tests | Written; new schema regression test not run by author |
 | Baseline notebook | Written; no cells executed or measurements inserted |
 | Accuracy, hallucination rates and timing | Unavailable |
@@ -981,14 +931,14 @@ external paths. A new backend belongs in `models.py`; do not introduce a model
 service just for orchestration.
 
 To add a detector, implement its local checkpoint adapter in `detectors.py` with
-status/error reporting. A new correction detector changes the experimental
-condition; keep HHEM out of the primary feedback loop. To change specialists,
+status/error reporting. A new evaluator changes the measurement condition;
+keep HHEM separate from generation. To change specialists,
 edit `ROLES`, source routing and deterministic findings in `systems.py`, then add
 mock contract tests and update the documented call count.
 
 Add metrics in `evaluation.py` using saved traces and clearly defined denominators.
 Keep unit-sensitive metrics separate. Retrieval top-k, mode, passage length,
-correction limit, seed and output budget are YAML settings. Changing one produces
+seed and output budget are YAML settings. Changing one produces
 a separate cohort; use it for a documented ablation, not a post-hoc replacement
 of an unfavorable run. Tests live together in `tests/test_pipeline.py`; extend
 them for actual upstream schemas after the server audit. Maintain this README
@@ -1003,7 +953,7 @@ inference, detectors, downloads or shell commands. No cells were executed during
 authoring. It includes a concise pipeline walkthrough, data readiness checks,
 explicit cohort selection, accuracy/numerical/support/timing tables, task plots,
 failure review, a worked evidence/prompt example, a generated baseline narrative,
-and sections for later guarded and multi-agent comparisons. Missing measurements
+and sections for later multi-agent comparisons. Missing measurements
 remain N/A. Old/stale evaluation summaries are not used as current results.
 
 The first baseline sequence, after activating your server environment, is:
@@ -1023,7 +973,7 @@ Use `prepare --download` only when raw files are absent. The present raw downloa
 does not need to be repeated to fix normalization. Start with ten selected
 examples; inspect completion/exclusion counts and traces before increasing the
 limit. The current GGUF configuration uses CPU; follow section 6 to enable CUDA
-on an allocated GPU. Baseline requires neither LettuceDetect nor HHEM. Missing
+on an allocated GPU. Baseline does not require HHEM. Missing
 HHEM simply leaves independent support metrics unavailable.
 
 The notebook now selects numbered Bash launches using `RUN_ID` (for example,
@@ -1040,7 +990,7 @@ Use the same Python environment as the project for its kernel. Run the notebook
 interface only on a machine/allocation permitted by your site's policy, and stop
 it when finished. No interface is started by the implementation author.
 
-The future sections preview guarded/multi-agent commands without executing them
+The future sections preview multi-agent commands without executing them
 and show only results matching the selected cohort/model. Changes to detector
 availability, code, packages or configuration can produce a new cohort: rerun
 baseline under the final common settings before pairing those experiments.

@@ -23,7 +23,7 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--model", choices=["qwen", "llama", "phi", "all"],
                              default="qwen" if command in {"run", "smoke"} else "all")
         if command in {"run", "smoke"}:
-            sub.add_argument("--system", choices=["baseline", "guarded", "multiagent", "all"], default="all")
+            sub.add_argument("--system", choices=["baseline", "multiagent", "all"], default="all")
             sub.add_argument("--limit", type=int, help="Fixed seeded subset, including explicit exclusions")
             sub.add_argument("--no-cache", action="store_true", help="Bypass generation caches and result resumption")
             sub.add_argument("--retry-errors", action="store_true", help="Retry failed/unavailable rows on resume")
@@ -36,8 +36,7 @@ def parser() -> argparse.ArgumentParser:
 
 def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
     from data import inference_input
-    from detectors import LettuceDetector
-    from models import LocalLLM, describe, resolve_checkpoint
+    from models import LocalLLM, resolve_checkpoint
     from retrieval import Retriever
     from systems import ResearchSystems
     examples = read_jsonl(Path(cfg["paths"]["data"]) / "processed/examples.jsonl")
@@ -57,7 +56,7 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
     retriever = Retriever(cfg)
     index = retriever.build()
     families = cfg["models"]["enabled"] if args.model == "all" else [args.model]
-    systems = ["baseline", "guarded", "multiagent"] if args.system == "all" else [args.system]
+    systems = ["baseline", "multiagent"] if args.system == "all" else [args.system]
     receipts = []
     for family in families:
         try:
@@ -69,24 +68,19 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
             append_jsonl(Path(cfg["paths"]["artifacts"]) / "results/unavailable_models.jsonl", receipt)
             receipts.append(receipt)
             continue
-        detector = LettuceDetector(cfg) if "guarded" in systems else None
-        # Include detector identity even when only running C1 so separately invoked systems pair.
-        from detectors import detector_path
-        lettuce_path = detector_path(cfg, "lettuce")
-        lettuce_identity = describe(Path(lettuce_path), "hf")["identity"] if lettuce_path else None
         from models import hardware
         llm = LocalLLM(checkpoint, cfg, cache=not args.no_cache)
         spec = manifest(cfg, {"checkpoint": checkpoint, "dataset_versions": sorted(
             {e["dataset_version"] for e in examples if e.get("dataset_version")}),
             "example_ids": [e["id"] for e in examples], "retrieval": index,
-            "lettuce_identity": lettuce_identity, "generation_cache_enabled": not args.no_cache,
+            "generation_cache_enabled": not args.no_cache,
             "inference_backend": getattr(llm, "backend_info", {"kind": "mock"})})
         identity = {k: v for k, v in spec.items() if k != "created_utc"}
         cohort = stable_hash(identity)[:20]
         spec["cohort_id"] = cohort
         spec["hardware"] = hardware()  # Memory availability varies; do not put it in the cohort hash.
         write_json(Path(cfg["paths"]["artifacts"]) / "results/manifests" / f"{family}-{cohort}.json", spec)
-        runner = ResearchSystems(llm, retriever, detector, cfg)
+        runner = ResearchSystems(llm, cfg)
         try:
             for system in systems:
                 path = Path(cfg["paths"]["artifacts"]) / "results" / system / family / f"{cohort}.jsonl"
@@ -123,8 +117,6 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
                                  "status_counts": dict(Counter(r["status"] for r in latest.values()))})
         finally:
             llm.close()
-            if detector:
-                detector.close()
     return {"runs": receipts, "note": "Generation only; run evaluate separately after releasing model memory."}
 
 

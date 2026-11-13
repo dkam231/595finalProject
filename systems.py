@@ -1,4 +1,4 @@
-"""C1 baseline, C2 detector-guided correction, C3 three specialists + aggregator."""
+"""C1 baseline and C3 three specialists + aggregator."""
 from __future__ import annotations
 
 import json
@@ -79,8 +79,8 @@ def claim_text(generation: dict) -> str:
 
 
 class ResearchSystems:
-    def __init__(self, llm: Any, retriever: Any, detector: Any, cfg: dict):
-        self.llm, self.retriever, self.detector, self.cfg = llm, retriever, detector, cfg
+    def __init__(self, llm: Any, cfg: dict):
+        self.llm, self.cfg = llm, cfg
 
     def generate(self, prompt: str, example: dict) -> dict:
         return self.llm.generate(prompt, system_prompt=SYSTEM_PROMPT,
@@ -90,53 +90,8 @@ class ResearchSystems:
     def baseline(self, example: dict, documents: list[dict]) -> dict:
         generation = self.generate(initial_prompt(example, documents), example)
         return {"status": generation["status"], "final": generation,
-                "generations": [generation], "stages": [], "evidence": documents,
-                "correction_iterations": 0, "retrieval_calls": 0}
-
-    def guarded(self, example: dict, documents: list[dict]) -> dict:
-        # No checkpoint means unexecuted C2, not an unguarded answer relabeled C2.
-        if self.detector is None or not self.detector.path:
-            return {"status": "unavailable", "error": "LettuceDetect checkpoint missing",
-                    "generations": [], "stages": [], "evidence": documents,
-                    "correction_iterations": 0, "retrieval_calls": 0}
-        output = self.baseline(example, documents)
-        if output["status"] != "ok":
-            return output
-        output["initial"] = output["final"]
-        evidence = {d["id"]: d for d in documents}
-        for iteration in range(self.cfg["guard"]["max_corrections"] + 1):
-            detection = self.detector.detect(example["question"], claim_text(output["final"]),
-                                             list(evidence.values()))
-            stage = {"iteration": iteration, "detection": detection}
-            output["stages"].append(stage)
-            if detection["status"] != "ok":
-                output["status"] = "detector_error" if detection["status"] == "error" else "unscorable"
-                break
-            if not detection["trigger"]:
-                output["acceptance"] = "no_spans_above_threshold_not_proof_of_correctness"
-                break
-            if iteration == self.cfg["guard"]["max_corrections"]:
-                output["acceptance"] = "correction_limit_reached"
-                break
-            query = example["question"] + " " + " ".join(s["text"] for s in detection["spans"])
-            extra = self.retriever.search(query, example)
-            output["retrieval_calls"] += 1
-            stage["retrieved"] = extra
-            evidence.update({d["id"]: d for d in extra})
-            prompt = (initial_prompt(example, list(evidence.values())) +
-                      "\nPREVIOUS ANSWER (may be wrong):\n" + claim_text(output["final"]) +
-                      "\nDETECTOR FLAGS (may also be wrong):\n" + json.dumps(detection["spans"]) +
-                      "\nRecheck each claim using evidence; remove unsupported statements. "
-                      "Return corrected final JSON; abstain if evidence is insufficient.")
-            revised = self.generate(prompt, example)
-            output["generations"].append(revised)
-            output["correction_iterations"] += 1
-            if revised["status"] != "ok":
-                output["status"] = "error"
-                break
-            output["final"] = revised
-        output["evidence"] = list(evidence.values())
-        return output
+                "generations": [generation], "evidence": documents,
+                "retrieval_calls": 0}
 
     def multiagent(self, example: dict, documents: list[dict]) -> dict:
         specialists, generations = [], []
@@ -160,10 +115,12 @@ class ResearchSystems:
         generations.append(final)
         return {"status": "ok" if all(g["status"] == "ok" for g in generations) else "error",
                 "final": final, "specialists": specialists, "generations": generations,
-                "stages": [], "evidence": documents, "correction_iterations": 0, "retrieval_calls": 0}
+                "evidence": documents, "retrieval_calls": 0}
 
     def run(self, system: str, example: dict, documents: list[dict]) -> dict:
         started = time.perf_counter()
+        if system not in {"baseline", "multiagent"}:
+            raise ValueError(f"Unsupported system: {system}. Choose baseline or multiagent.")
         output = getattr(self, system)(example, documents)
         generations = output.get("generations", [])
         parsed = output.get("final", {}).get("parsed_answer", {})
@@ -179,7 +136,6 @@ class ResearchSystems:
                       output_tokens=sum(g.get("output_tokens") or 0 for g in generations),
                       generation_latency_s=sum(g.get("latency_s", 0) for g in generations),
                       inference_latency_s=sum(g.get("inference_latency_s", 0) for g in generations),
-                      detector_latency_s=sum(s["detection"].get("latency_s", 0) for s in output.get("stages", [])),
                       observed_latency_s=time.perf_counter() - started,
                       cache_hits=sum(g.get("cache_hit", False) for g in generations),
                       invalid_citations=[i for i in ids if i not in allowed],

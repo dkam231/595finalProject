@@ -16,6 +16,7 @@ env/
 .env.*
 !.env.example
 .ipynb_checkpoints/
+data/
 
 # Downloaded model weights and local model caches.
 models/

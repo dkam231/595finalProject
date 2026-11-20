@@ -25,6 +25,29 @@ python run_guard.py --subset subsets/long_context.json --limit 1 --out-dir outpu
 The `cohort_id`s are the same as the final runs on these subsets will have (`--per-type` selects
 questions from the same subset file). Keep the sample out of `outputs/results` so it is never mixed in.
 
+## Fields evaluation needs
+
+Paths are into one record (one JSON line). Complete field list: [README section 7](../README.md#7-output-format).
+
+| Purpose | Field | Notes |
+|---|---|---|
+| Pair configs on the same question | `cohort_id`, `model`, `example_id` | `example_id` = QA.json `uuid`; one cohort per model (includes the model's Ollama digest) |
+| Which config | `system` | `baseline` (Config 1), `guard` (Config 2), later `multiagent` (Config 3) |
+| Question type | `task`, `subtask` | `task` = FinTMMBench type (FinancialTable, StockPrice, ...) |
+| Completed or failed | `status` | `ok` or `error`; `error` records have no `final`, `generations`, `evidence` |
+| Answer to score | `final.parsed_answer.answer` | e.g. `"Q2 2022 and Q3 2022"`, `"51000000 USD"`, `"insufficient evidence"` |
+| Text for HHEM | `final.parsed_answer.answer` + `" "` + `final.parsed_answer.explanation` | same as the root `claim_text` |
+| Premise for HHEM | `evidence[].id`, `evidence[].text` | what the final answer was based on, as the model saw it; join as `"[id] text"` (`read_results.premise`) |
+| Gold answers | `gold[].answer` (`gold[].explanation`) | a list; any gold answer can match. Never shown to a model |
+| Refusal | `final.parsed_answer.answer` contains `insufficient evidence` | |
+| Answer format problems | `final.parsed_answer.parse_status` | `json` / `plain_text` / `unfinished_reasoning` / `empty` |
+| Citation errors | `invalid_citations` | cited evidence IDs that match no evidence shown |
+| Cost: calls and tokens | `llm_calls`, `input_tokens`, `output_tokens` | summed over all calls for the question |
+| Cost: time | `observed_latency_s` (`generation_latency_s` = LLM time only) | Config 2 includes Config 1's first attempt, detection and retries |
+| Long evidence | `ctx_info.context_cut`, `ctx_info.context_chars_kept` | evidence was shortened to fit `num_ctx` |
+| Config 2 outcome | `guard.attempts`, `guard.final_attempt`, `guard.answer_changed`, `guard.flagged_first`, `guard.flagged_final`, `guard.stop_reason`, `guard.detection_latency_s` | `answer_changed` = the final answer is a retry, not attempt 1 |
+| Run settings (for the report) | `prompt_version`, `options`, `model_digest`, `dataset_version`, `evidence_mode`, `backend`; Config 2: `guard.reprompt_version`, `guard.normalize`, `guard.max_retries`, `guard.min_confidence` | constant within a cohort file |
+
 ## Cases covered
 
 - 3 models, all 5 question types, 2 cohorts per model (`baseline_subset-...`, `long_context-...`)

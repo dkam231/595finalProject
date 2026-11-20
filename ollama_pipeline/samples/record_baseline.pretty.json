@@ -1,0 +1,132 @@
+{
+  "cohort_id": "baseline_subset-bef39469",
+  "system": "baseline",
+  "model": "qwen3.5:4b",
+  "model_digest": "d8b0f5e9760c",
+  "example_id": "9c014dc49e8d68384ff3b1456bfaf6a3",
+  "task": "FinancialTable",
+  "subtask": [
+    "Extraction",
+    "Counting"
+  ],
+  "question": "During which quarters did ASML Holding's longTermInvestments show growth above 950000000 EUR between Q1 2022 and Q4 2022?",
+  "dataset_version": "qa-fde320a47c75",
+  "prompt_version": "v5",
+  "evidence_mode": "oracle",
+  "backend": "ollama",
+  "gold": [
+    {
+      "answer": "Q2 2022 and Q3 2022",
+      "explanation": "In Q1 2022, the longTermInvestments were 940000000 EUR, which is below 950000000 EUR.In Q2 2022, the longTermInvestments increased to 961400000 EUR, thus showing growth above 950000000 EUR.In Q3 2022, the longTermInvestments further increased to 998700000 EUR, maintaining growth above 950000000 EUR.In Q4 2022, the longTermInvestments decreased to 923600000 EUR, which is below 950000000 EUR."
+    }
+  ],
+  "options": {
+    "temperature": 0.7,
+    "top_p": 0.8,
+    "top_k": 20,
+    "seed": 42,
+    "num_ctx": 20480,
+    "num_predict": 1024
+  },
+  "status": "ok",
+  "final": {
+    "role": "single",
+    "status": "ok",
+    "raw_output": "{\n\"explanation\": \"ASML Holding's longTermInvestments were above 950 million EUR in Q1 2022 (940 million), Q2 2022 (961.4 million), and Q3 2022 (998.7 million), but dropped below this threshold in Q4 2022 (923.6 million). Therefore, the quarters showing growth above 950 million EUR are Q2 and Q3.\",\n\"answer\": \"Q2 2022 and Q3 2022\",\n\"evidence_ids\": [\n\"[FinancialTable-49b908a97f94dd7d452cc6828996e085]\",\n\"[FinancialTable-fe6db6150e00099672301f3140a1552f]\",\n\"[FinancialTable-e25140278a40724d79d702f215c46b30]\"\n]\n}",
+    "parsed_answer": {
+      "answer": "Q2 2022 and Q3 2022",
+      "explanation": "ASML Holding's longTermInvestments were above 950 million EUR in Q1 2022 (940 million), Q2 2022 (961.4 million), and Q3 2022 (998.7 million), but dropped below this threshold in Q4 2022 (923.6 million). Therefore, the quarters showing growth above 950 million EUR are Q2 and Q3.",
+      "evidence_ids": [
+        "FinancialTable-49b908a97f94dd7d452cc6828996e085",
+        "FinancialTable-fe6db6150e00099672301f3140a1552f",
+        "FinancialTable-e25140278a40724d79d702f215c46b30"
+      ],
+      "parse_status": "json",
+      "cited_evidence_ids": [
+        "[FinancialTable-49b908a97f94dd7d452cc6828996e085]",
+        "[FinancialTable-fe6db6150e00099672301f3140a1552f]",
+        "[FinancialTable-e25140278a40724d79d702f215c46b30]"
+      ],
+      "invalid_evidence_ids": []
+    },
+    "input_tokens": 734,
+    "output_tokens": 250,
+    "latency_s": 3.792,
+    "prompt_chars": 2098,
+    "truncated": false
+  },
+  "generations": [
+    {
+      "role": "single",
+      "status": "ok",
+      "raw_output": "{\n\"explanation\": \"ASML Holding's longTermInvestments were above 950 million EUR in Q1 2022 (940 million), Q2 2022 (961.4 million), and Q3 2022 (998.7 million), but dropped below this threshold in Q4 2022 (923.6 million). Therefore, the quarters showing growth above 950 million EUR are Q2 and Q3.\",\n\"answer\": \"Q2 2022 and Q3 2022\",\n\"evidence_ids\": [\n\"[FinancialTable-49b908a97f94dd7d452cc6828996e085]\",\n\"[FinancialTable-fe6db6150e00099672301f3140a1552f]\",\n\"[FinancialTable-e25140278a40724d79d702f215c46b30]\"\n]\n}",
+      "parsed_answer": {
+        "answer": "Q2 2022 and Q3 2022",
+        "explanation": "ASML Holding's longTermInvestments were above 950 million EUR in Q1 2022 (940 million), Q2 2022 (961.4 million), and Q3 2022 (998.7 million), but dropped below this threshold in Q4 2022 (923.6 million). Therefore, the quarters showing growth above 950 million EUR are Q2 and Q3.",
+        "evidence_ids": [
+          "FinancialTable-49b908a97f94dd7d452cc6828996e085",
+          "FinancialTable-fe6db6150e00099672301f3140a1552f",
+          "FinancialTable-e25140278a40724d79d702f215c46b30"
+        ],
+        "parse_status": "json",
+        "cited_evidence_ids": [
+          "[FinancialTable-49b908a97f94dd7d452cc6828996e085]",
+          "[FinancialTable-fe6db6150e00099672301f3140a1552f]",
+          "[FinancialTable-e25140278a40724d79d702f215c46b30]"
+        ],
+        "invalid_evidence_ids": []
+      },
+      "input_tokens": 734,
+      "output_tokens": 250,
+      "latency_s": 3.792,
+      "prompt_chars": 2098,
+      "truncated": false
+    }
+  ],
+  "evidence": [
+    {
+      "id": "FinancialTable-49b908a97f94dd7d452cc6828996e085",
+      "source_type": "FinancialTable",
+      "text": "(FinancialTable) ASML Holding (ASML), Quarter 2022-03-31: longTermInvestments = 940000000 EUR"
+    },
+    {
+      "id": "FinancialTable-e25140278a40724d79d702f215c46b30",
+      "source_type": "FinancialTable",
+      "text": "(FinancialTable) ASML Holding (ASML), Quarter 2022-09-30: longTermInvestments = 998700000 EUR"
+    },
+    {
+      "id": "FinancialTable-0e193550899055380ad5cea1789b3e0f",
+      "source_type": "FinancialTable",
+      "text": "(FinancialTable) ASML Holding (ASML), Quarter 2022-12-31: longTermInvestments = 923600000 EUR"
+    },
+    {
+      "id": "FinancialTable-c523dd054b69ea68bab65ff950bff8ca",
+      "source_type": "FinancialTable",
+      "text": "(FinancialTable) ASML Holding (ASML), Year 2022-12-31: longTermInvestments = 923600000 EUR"
+    },
+    {
+      "id": "FinancialTable-fe6db6150e00099672301f3140a1552f",
+      "source_type": "FinancialTable",
+      "text": "(FinancialTable) ASML Holding (ASML), Quarter 2022-06-30: longTermInvestments = 961400000 EUR"
+    }
+  ],
+  "llm_calls": 1,
+  "input_tokens": 734,
+  "output_tokens": 250,
+  "generation_latency_s": 3.792,
+  "observed_latency_s": 3.793,
+  "invalid_citations": [],
+  "malformed_citations": false,
+  "truncated": false,
+  "physical_llm_calls": 1,
+  "inference_latency_s": null,
+  "cache_hits": 0,
+  "retrieval_calls": 0,
+  "ctx_info": {
+    "context_chars_original": 462,
+    "context_chars_kept": 462,
+    "context_cut": false,
+    "passages_cut": 0
+  },
+  "timestamp": "2026-11-20T16:27:22"
+}

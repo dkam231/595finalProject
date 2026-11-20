@@ -72,6 +72,7 @@ Open questions and findings that need team decisions are collected in [`DISCUSSI
     │   ├── pilot_prompt_v2/, pilot_prompt_v2_mixed/, pilot_prompt_v3/, pilot_prompt_v4/,
     │   ├── pilot_prompt_v5/, long_v5/
     │   └── detection/             # LettuceDetect results on saved answers
+    ├── samples/                   # sample results + loader for the evaluation code (samples/README.md)
     ├── notes/
     │   └── Problematic_Question.json  # a question whose gold answer needs data not in its sources
     ├── data/                      # FinTMMBench repo (section 4, not in git)
@@ -581,6 +582,10 @@ text the spans refer to) and `ctx_info`; attempt 1 has `reused_from_baseline: tr
 (`attempts`, `final_attempt`, `retried`, `answer_changed`, `flagged_first`, `flagged_final`,
 `stop_reason`: `passed` / `max_retries`, `detection_latency_s`). `evidence` and `ctx_info` belong to the
 final attempt. `observed_latency_s` = Config 1's time for attempt 1 + detection + retries.
+
+**Samples:** [`samples/`](samples/README.md) holds 66 real records (3 models x Config 1 and 2, short and
+long-context questions), two indented examples and `samples/read_results.py`, a loader showing which
+fields evaluation uses.
 
 A new configuration only needs `records.generation_record`, `records.build_record` and
 `records.append`; see the example at the top of `records.py` and `run_baseline.py`.

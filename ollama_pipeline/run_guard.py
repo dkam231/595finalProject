@@ -65,7 +65,6 @@ if args.per_type:
              if seen.setdefault(it["type"], 0) < args.per_type
              and not seen.__setitem__(it["type"], seen[it["type"]] + 1)]
 items = items[:args.limit]
-cohort = cohort_id(args.subset)
 num_ctx = OPTIONS["num_ctx"]
 baseline_root = args.baseline_dir or args.out_dir
 
@@ -146,6 +145,7 @@ def answer_question(model: str, item: dict, base: dict) -> tuple[dict, float]:
 
 
 for model in args.models:
+    cohort = cohort_id(args.subset, model)          # includes the model's Ollama digest
     base_path = results_path(baseline_root, "baseline", model, cohort)
     baseline = {r["example_id"]: r for r in read_records(base_path) if r["status"] == "ok"}
     versions = {r.get("prompt_version") for r in baseline.values()}

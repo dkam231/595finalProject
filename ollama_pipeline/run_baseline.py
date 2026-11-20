@@ -45,11 +45,11 @@ if args.per_type:
              if seen.setdefault(it["type"], 0) < args.per_type
              and not seen.__setitem__(it["type"], seen[it["type"]] + 1)]
 items = items[:args.limit]
-cohort = cohort_id(args.subset)
 load_corpus()        # load once now, so it is not counted in the first question's latency
 num_ctx = OPTIONS["num_ctx"]
 
 for model in args.models:
+    cohort = cohort_id(args.subset, model)          # includes the model's Ollama digest
     out_path = results_path(args.out_dir, SYSTEM, model, cohort)
     done = load_done(out_path, PROMPT_VERSION)
     todo = [it for it in items if it["uuid"] not in done]

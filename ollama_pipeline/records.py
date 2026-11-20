@@ -11,9 +11,10 @@ Layout (same as the teammate's artifacts/results/<system>/<model>/<cohort>.jsonl
 
 - system      "baseline" | "guard" | "multiagent"
 - model dir   model name with ":" and "/" replaced (Windows forbids ":" in names)
-- cohort_id   "<subset name>-<hash of the shared run settings>". Every configuration
-              run on the same subset with the same settings gets the same cohort_id,
-              so evaluation can pair them question by question.
+- cohort_id   "<subset name>-<hash of the run settings and the model's Ollama digest>".
+              Every configuration run on the same subset with the same settings and the
+              same model weights gets the same cohort_id, so evaluation can pair them
+              question by question. Re-pulling a model that changed gives a new cohort.
 
 One record per question (see build_record). A failed question is written with
 status "error" and retried by the next run; when reading, the latest record of each
@@ -21,7 +22,7 @@ example_id wins (as in the teammate's load_results).
 
 Usage in a run script:
 
-    cohort = cohort_id(subset_path)
+    cohort = cohort_id(subset_path, model)
     path = results_path(root, "baseline", model, cohort)
     done = load_done(path, PROMPT_VERSION)
     ...
@@ -62,14 +63,35 @@ def dataset_version() -> str:
     return "qa-" + hashlib.sha256(Path(QA_PATH).read_bytes()).hexdigest()[:12]
 
 
-def cohort_id(subset_path: Path | str) -> str:
-    """Same subset + same shared settings -> same cohort_id, for every configuration.
+@lru_cache(maxsize=None)
+def model_digest(model: str) -> str:
+    """Ollama's ID of the model weights (the 12 characters `ollama list` shows).
+
+    A tag such as "qwen3.5:4b" can point to new weights after `ollama pull`; the
+    digest tells them apart, like the checkpoint identity in the root code.
+    """
+    import ollama
+    try:
+        models = ollama.list().models
+    except Exception as e:
+        raise SystemExit(f"Cannot reach Ollama to read the digest of {model} ({e}). Is Ollama running?")
+    names = {model, model + ":latest"}
+    for m in models:
+        if m.model in names and m.digest:
+            return m.digest.removeprefix("sha256:")[:12]
+    raise SystemExit(f"{model} is not in `ollama list`. Pull it first: ollama pull {model}")
+
+
+def cohort_id(subset_path: Path | str, model: str) -> str:
+    """Same subset + same settings + same model weights -> same cohort_id, for every
+    configuration (one cohort per model, as in the root code).
 
     Prompt versions are NOT part of it: Config 3 has its own prompts. Each record
     stores prompt_version, and load_done() refuses to mix versions in one file.
     """
     from prompts import OUTPUT_RESERVE_TOKENS, SAFE_CHARS_PER_TOKEN
-    identity = {"subset": Path(subset_path).stem, "dataset_version": dataset_version(),
+    identity = {"subset": Path(subset_path).stem, "model": model, "model_digest": model_digest(model),
+                "dataset_version": dataset_version(),
                 "options": OPTIONS, "evidence": EVIDENCE_MODE, "backend": BACKEND,
                 "fit": [SAFE_CHARS_PER_TOKEN, OUTPUT_RESERVE_TOKENS]}
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:8]
@@ -124,6 +146,7 @@ def _common(system: str, model: str, item: dict, cohort: str, prompt_version: st
         "cohort_id": cohort,
         "system": system,
         "model": model,
+        "model_digest": model_digest(model),
         "example_id": item["uuid"],
         "task": item["type"],
         "subtask": item.get("subtask"),

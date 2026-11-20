@@ -9,13 +9,12 @@
 | Long contexts are still given to the models (shortened to fit, see below); not handling them well is a limitation we report | `data.fit_contexts`, README 8.2 |
 | Runs: all 5,255 non-Chart questions, the 100-question subset, and 10 extra long-context questions | `subsets/` |
 | Answers use the JSON format of the root code (`answer`, `explanation`, `evidence_ids`, `"insufficient evidence"`) | `answer_format.py` |
-| Final experiments run locally on a laptop GPU (8 GB), closer to local deployment than the cluster | README 8 |
 
 ### Part 1: Must discuss at this meeting (in this order)
 
 | # | Item | Decision needed |
 |---|---|---|
-| 1 | [Merge plan: one generation pipeline](#1-merge-plan-one-generation-pipeline) | Config 3 on Ollama + oracle evidence; Phi variant; `deterministic_findings` |
+| 1 | [Merge plan: one generation pipeline](#1-merge-plan-one-generation-pipeline) | Config 3 on Ollama + oracle evidence; oracle vs. retrieval; Phi variant; `deterministic_findings` |
 | 2 | [Freeze prompt v5](#2-freeze-prompt-v5) | Use v5 for the final runs |
 | 3 | [Config 2: remaining choices](#3-config-2-remaining-choices) | Skip retries for refusals; detector threshold; re-prompt text |
 | 4 | [Answerable questions and gold quality](#4-answerable-questions-and-gold-quality) | Label or replace; who labels |
@@ -29,6 +28,7 @@
 | 7 | [Inference settings](#7-inference-settings) | Shared sampling; repeated seeds |
 | 8 | [Context formatting](#8-context-formatting) | Sort by date; deduplicate |
 | 9 | [Results in git](#9-results-in-git) | Commit full results or share them elsewhere |
+| 9b | [Machine for the final runs](#9b-machine-for-the-final-runs) | One machine for all configs; whose |
 
 ### Part 3: For information
 
@@ -66,7 +66,10 @@ All three configurations answer the same questions with the same three local mod
 
 ### 1. Merge plan: one generation pipeline
 
-Details: README section 2.
+Details: README section 2. **README 2.3 lists all differences from the root code** (12, each with the
+reason). Only the ones below need a decision; the others follow from them (no date filter, whole sources
+instead of 2,400-character windows, `retrieval_calls` 0 all follow from oracle evidence) or are
+bookkeeping (no generation cache, subset file order, model digest in `cohort_id`).
 
 **Proposal:** all three configs generate their answers in `ollama_pipeline/`, with the same backend (Ollama), the same evidence (oracle sources, shortened the same way) and the same settings. Otherwise a difference between Config 1 and Config 3 could come from the backend or the retrieval instead of the architecture.
 
@@ -76,11 +79,33 @@ Details: README section 2.
 | TF-IDF retrieval | oracle evidence (each question's gold sources) | isolates generation, where hallucination happens (item 11) |
 | Phi-4-mini-reasoning | `phi4-mini:3.8b` (instruct) | reasoning output conflicts with the JSON answer and costs many tokens; Qwen runs with thinking off, so instruct models keep all three comparable |
 
+**Oracle evidence vs. retrieval: the trade-off.** This is the largest difference from the root code.
+
+The root README (section 8) says only: C1 "does not receive oracle evidence selected from answer
+reasoning. This explicit condition avoids claiming a no-retrieval baseline when source material actually
+comes from the common retriever." Its design also keeps every gold annotation out of inference
+(`inference_input()` allowlist) and filters evidence by company and date.
+
+| | Oracle (gold sources), used here | Retrieval (root TF-IDF, top 4) |
+|---|---|---|
+| What the results mean | Does the model hallucinate **when it has the right evidence**? Generation only | How a full local assistant behaves; retrieval and generation errors mixed |
+| Use of gold annotations | The source IDs come from `answers[*].source` in QA.json, i.e. **part of the answer annotation**. The answer text is never shown, but the model gets perfect retrieval | None: gold is used for evaluation only |
+| Missing evidence | Only where the dataset itself lacks it (item 4) | Also when retrieval misses: ~9% of questions need more than 4 records (e.g. 5 quarters for ASML), and table records are ~160K near-identical single-value rows, where TF-IDF may pick the wrong quarter or indicator (not measured) |
+| Temporal leakage | Not an issue: only the records the question was written from | Needs the root code's date filters |
+| Status | Configs 1 and 2 implemented and tested | Root code written; not yet run (per its README) |
+
+**Proposed compromise:** oracle evidence for the main experiments (all three configs), reported as
+"the generation stage of a RAG pipeline with oracle retrieval"; then, if time allows, **Config 1 with the
+root TF-IDF retrieval on the 100-question subset** as an extension, to show how much retrieval changes
+accuracy and hallucination. The retrieved passages would go into the same record format
+(`evidence_mode: "tfidf"`, a separate `cohort_id`).
+
 **Config 3 port** (`run_multiagent.py`): `ROLES`, specialist prompts and aggregator from `systems.py`, using `data.group_by_type`, `data.fit_contexts`, `ANSWER_SCHEMA` and `records.py` (README 2.4). Run it on `subsets/baseline_subset.json` so it gets the same `cohort_id` as Configs 1 and 2.
 
 **Decide:**
 
 - Agree on the single pipeline (Ollama + oracle) for all three configs.
+- Oracle for the main experiments + retrieval extension on the subset (above), or retrieval for everything.
 - Phi instruct (proposed) or reasoning.
 - Keep `deterministic_findings` (pre-computed changes given to the specialists) or not. It gives Config 3 help that Configs 1 and 2 do not get; if kept, report it as part of Config 3.
 
@@ -208,6 +233,21 @@ The root `evaluation.py` functions can be reused (`score_answer`, `financial_num
 
 Each record stores the evidence the model saw. For all 5,255 questions a results file is about **30 MB per model** (fine for GitHub's 100 MB limit), so 3 models x 3 configs is ~270 MB. Commit only the 100 + 10 subsets and share the full runs another way (e.g. a shared drive)?
 
+### 9b. Machine for the final runs
+
+Not decided yet. Whatever machine is chosen, **all configs should run in the same environment**:
+
+- **Latency** depends on the hardware, so cost can only be compared between runs on the same machine.
+- **Same model weights**: `cohort_id` includes each model's Ollama digest, so runs with different
+  weights (e.g. pulled at different times) are never paired. Pull the models once and do not pull again.
+- **Exact outputs**: the same seed can still give slightly different text on another GPU or driver.
+- Config 2 reuses Config 1's answers, so the two should run on the same machine.
+
+Options: the laptop GPU used so far (8 GB; closer to local deployment; all settings measured there) or
+the cluster (faster; needs Ollama installed there and `tests/check_ctx.py` re-run, since GPU memory and
+speed differ). If the work must be split, keep each config's runs on one machine, check that `ollama list`
+shows the same digests, and compare latency only within a machine.
+
 ---
 
 ## Part 3: For information
@@ -221,7 +261,7 @@ Each record stores the evidence the model saw. For all 5,255 questions a results
 
 ### 11. Oracle context vs. retrieval
 
-Each question gets only its own gold source records; there is no retrieval step. This keeps the comparison clean (errors come from the model) and matches "a financial question paired with the relevant contexts" in the proposal. In the report: "we simulate the generation stage of a RAG pipeline with oracle retrieval". Retrieval (the root TF-IDF code) or distractor contexts could be an extension.
+Each question gets only its own gold source records; there is no retrieval step. This matches "a financial question paired with the relevant contexts" in the proposal. In the report: "we simulate the generation stage of a RAG pipeline with oracle retrieval". The trade-off against the root code's retrieval and the proposed compromise are in item 1. Distractor contexts (e.g. same company, other dates) would be a cheaper middle ground.
 
 ### 12. Latency and cost measurement
 
@@ -231,7 +271,7 @@ Each question gets only its own gold source records; there is no retrieval step.
 
 ### 13. Run plan and time estimates
 
-Laptop GPU, estimates from the pilots:
+Estimates from the pilots on the laptop GPU (8 GB):
 
 | Subset | Config 1 | Config 2 (after Config 1) |
 |---|---|---|

@@ -105,6 +105,8 @@ The root code stays in the repository as reference (and for a possible retrieval
 | `utils.parse_answer` | `answer_format.parse_answer` (same logic, plus `parse_status`) |
 | `claim_text` = answer + explanation (what hallucination checks read) | `answer_format.claim_text` |
 | Result record fields and layout (`systems.ResearchSystems.run`, `evaluation.load_results`): `example_id`, `system`, `status`, `final.parsed_answer`, `evidence`, `llm_calls`, tokens, latencies, `invalid_citations`, `results/<system>/<model>/<cohort>.jsonl` | `records.py` (section 7) |
+| A cohort hash over the run conditions, including the checkpoint identity, so incompatible runs are never paired | `records.cohort_id(subset, model)`: subset, dataset hash, `OPTIONS`, evidence mode, backend, context fitting and the model's **Ollama digest** |
+| Gold answers and QA reference explanations never enter a prompt | same: gold is stored in each record for scoring only |
 
 ### 2.3 Deliberately different
 
@@ -115,6 +117,13 @@ The root code stays in the repository as reference (and for a possible retrieval
 | Phi-4-mini-reasoning | `phi4-mini:3.8b` (instruct) | matched with Qwen 3.5 4B and Llama 3.2 3B (section 8.1) |
 | `prepare` → `examples.jsonl`, `dataset_version` from it | questions and gold read from `data/QA.json`; `dataset_version` = hash of QA.json | no extra preparation step |
 | LettuceDetect removed | LettuceDetect kept as the Config 2 guard | team decision: Config 2 stays |
+| C1 receives the shared top-4 retrieved passages and explicitly **no oracle evidence** | Config 1, 2 and 3 receive the question's gold sources | the largest difference: results describe generation with perfect retrieval and must be reported as such (`DISCUSSION.md` item 11) |
+| Evidence filtered by company and by a temporal cutoff (no document dated after the question) | no filtering: the gold sources are the evidence | the gold sources are the records the question was written from; no unrelated or future documents are added |
+| Long documents split into 2,400-character windows; at most 4 windows (~10K characters) | whole sources; shortened only if the prompt would exceed `num_ctx` (up to ~58K characters, section 8.2) | keep complete evidence where it fits; how much was cut is recorded (`ctx_info`) |
+| System prompt + user prompt; question metadata before the evidence | one user message (prompt v5): evidence, question, then instructions | Ollama drops the *beginning* of a too-long prompt, so instructions go last (section 6, `prompts.py`) |
+| Generation cache (`cache_hits`, `physical_llm_calls`) | no cache; every call is generated (`cache_hits` 0) | latency is measured on real calls; Config 2 reuses Config 1's answer explicitly instead |
+| Questions ordered by a hash of seed and ID; `--limit` takes a stable prefix | fixed subset files (`subsets/`), file order; `--limit` takes the first N | subsets are shared files, so every config uses the same questions |
+| `retrieval_calls` = 1 for every system (shared initial retrieval) | `retrieval_calls` = 0 | no retrieval; the evaluation's "retrieval frequency" metric is not meaningful here |
 
 ### 2.4 Still to do
 
@@ -477,7 +486,7 @@ Builds, writes and reads the shared output records (section 7). A run script nee
 ```python
 from records import cohort_id, results_path, load_done, generation_record, build_record, append, evidence_from
 
-cohort = cohort_id(subset_path)
+cohort = cohort_id(subset_path, model)                       # one cohort per model
 path = results_path("outputs/results", "multiagent", model, cohort)
 done = load_done(path, PROMPT_VERSION)                         # example_ids already answered
 gen = generation_record(generate(...), prompt, shown_ids, role="aggregator")   # one per LLM call
@@ -521,10 +530,15 @@ outputs/results/<system>/<model folder>/<cohort_id>.jsonl
 
 - `system`: `baseline` (Config 1), `guard` (Config 2) or `multiagent` (Config 3).
 - `model folder`: the model name with `:` replaced by `-` (`qwen3.5-4b`); Windows does not allow `:`.
-- `cohort_id`: `<subset name>-<hash>`, for example `all_text-1a2b3c4d`. The hash covers the shared run
-  settings (dataset version, `OPTIONS`, oracle evidence, Ollama, context fitting). Every configuration
-  run on the same subset with the same settings gets the same `cohort_id`, so evaluation can pair them
-  question by question. Prompt versions are not part of it (Config 3 has its own prompts).
+- `cohort_id`: `<subset name>-<hash>`, for example `all_text-1a2b3c4d`, one per model. The hash covers
+  the run conditions: subset, dataset version, `OPTIONS`, oracle evidence, Ollama, context fitting, the
+  model name and its **Ollama digest** (the ID `ollama list` shows, i.e. the exact weights). Every
+  configuration run on the same subset with the same settings and weights gets the same `cohort_id`, so
+  evaluation can pair them question by question. Prompt versions are not part of it (Config 3 has its own
+  prompts).
+- **Do not `ollama pull` a model again during the experiments.** If the tag now points to new weights,
+  the digest and therefore the `cohort_id` change: new results go to a new file and no longer pair with
+  the earlier configs. Record the digests (`ollama list`) with the results.
 
 One JSON object per line, one line per question. A failed question is written with `status: "error"`
 and retried by the next run; when reading, the **latest record of each `example_id` wins**
@@ -533,6 +547,7 @@ and retried by the next run; when reading, the **latest record of each `example_
 | Field | Meaning |
 |---|---|
 | `cohort_id`, `system`, `model`, `example_id`, `task`, `subtask`, `question` | which run, configuration, model and question (`example_id` = QA.json `uuid`, `task` = question type) |
+| `model_digest` | Ollama digest of the model weights (part of `cohort_id`) |
 | `dataset_version` | hash of QA.json |
 | `prompt_version`, `evidence_mode` (`oracle`), `backend` (`ollama`), `options` | how the answer was made |
 | `status` | `ok` or `error` (then `error` holds the message) |

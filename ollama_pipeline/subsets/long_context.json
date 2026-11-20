@@ -1,0 +1,39 @@
+{
+  "description": "Long-context slice: news questions whose context is shortened to fit num_ctx. Report separately from the main subset.",
+  "created": "2026-11-18",
+  "seed": 42,
+  "per_type": 5,
+  "criterion": "context_cut under prompt v5, num_ctx 20480",
+  "pool_sizes": {
+    "NewsSentiment": 101,
+    "NewsEvent": 29
+  },
+  "context_chars_original": {
+    "0c148f599af76b47827fbc06fee4b700": 114201,
+    "4f968ec48c36c9661f6d8b6290d77921": 69798,
+    "0314ecda739b68a569f18a0d5e2c08a5": 57774,
+    "0fb950a08ae9cf3ed8ba9af2e7e6bb04": 114201,
+    "fae61d51a5b381af139f6c4f041c6663": 67303,
+    "4572b4f59ffd2ffac08c0e7166db1723": 79877,
+    "35f910155834183078463a410082e8e9": 336806,
+    "5b961059d8a45bcd7145f84a0970504b": 142649,
+    "51bff50018bd88a9324004514a9a2e05": 81145,
+    "8e97bf37aab10f3821970fbf27dae042": 331594
+  },
+  "counts": {
+    "NewsEvent": 5,
+    "NewsSentiment": 5
+  },
+  "uuids": [
+    "0c148f599af76b47827fbc06fee4b700",
+    "4f968ec48c36c9661f6d8b6290d77921",
+    "0314ecda739b68a569f18a0d5e2c08a5",
+    "0fb950a08ae9cf3ed8ba9af2e7e6bb04",
+    "fae61d51a5b381af139f6c4f041c6663",
+    "4572b4f59ffd2ffac08c0e7166db1723",
+    "35f910155834183078463a410082e8e9",
+    "5b961059d8a45bcd7145f84a0970504b",
+    "51bff50018bd88a9324004514a9a2e05",
+    "8e97bf37aab10f3821970fbf27dae042"
+  ]
+}

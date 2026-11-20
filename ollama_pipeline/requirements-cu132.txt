@@ -1,0 +1,5 @@
+# One-command install for NVIDIA GPUs with a CUDA 13.2+ driver (check with nvidia-smi).
+# Other machines: see the comments in requirements.txt.
+--extra-index-url https://download.pytorch.org/whl/cu132
+torch==2.15.0+cu132
+-r requirements.txt

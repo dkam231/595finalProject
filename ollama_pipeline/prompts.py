@@ -1,0 +1,168 @@
+"""
+Prompt templates shared by all models.
+
+Every model in a given step gets exactly the same prompt text. If a prompt is
+changed, bump PROMPT_VERSION, re-run the affected experiments, and keep the old
+results in a separate folder (e.g. outputs/baseline_prompt_v1/).
+
+Version history
+---------------
+v1  Strict "ONLY the context" prompt, one or two sentences.
+    Results: outputs/baseline_prompt_v1/. Models refused 46-64% of the questions,
+    mostly StockPrice / MultiPriceTable questions that need a calculation, even when
+    all needed numbers were in the context or the question.
+v2  Allows calculations and standard financial formulas, asks the model to write
+    numbers and dates exactly as in the context, up to three sentences. Piloted only
+    (outputs/pilot_prompt_v2*): fewer refusals for Llama, but over-cautious Qwen on
+    news, and the "copy numbers exactly" line was mostly ignored.
+v3  Same content rules as v2 (calculations allowed, numbers in the question
+    may be used), but the output is the JSON format of the multi-agent code:
+    {"answer", "explanation", "evidence_ids"}, enforced with answer_format.ANSWER_SCHEMA.
+    Abstention is answer = "insufficient evidence" (same wording as the multi-agent
+    code). Each context line starts with its source ID in square brackets.
+    Pilot (outputs/pilot_prompt_v3): 60/60 valid JSON, short answers, fewer and
+    mostly justified refusals; some answers in Spanish for a Spanish article; one
+    answer contradicted its own explanation.
+v4  v3 plus:
+    - instructions AFTER the evidence and question: Ollama cuts too-long prompts from
+      the start (tests/check_truncation.py), which removed top-of-prompt instructions;
+    - our own context truncation (data.fit_contexts) so the prompt fits num_ctx and
+      Ollama never truncates; cut passages keep their beginning and end in "[truncated]";
+    - "explanation" before "answer" in the JSON (reason first, then answer);
+    - answer and explanation in English.
+    Pilot (outputs/pilot_prompt_v4): answer/explanation contradiction gone, Llama no
+    longer invents numbers for unanswerable questions, but date-range sentiment
+    questions were refused ("no articles covering the whole period"), and Llama cited
+    the "[News, date]" header instead of the ID.
+v5  (current) v4 plus:
+    - date-range questions: evidence dated within the range counts; it does not need
+      to cover the whole period;
+    - the type/date header is written as "(News, 2022-08-01)", so the ID is the only
+      square-bracketed text at the start of each evidence item.
+"""
+
+PROMPT_VERSION = "v5"
+
+SINGLE_AGENT_V1 = """Answer the question using ONLY the information in the context.
+If the context does not contain the answer, say "The context does not provide this information."
+Do not add any outside knowledge. Answer in one or two plain sentences, no Markdown.
+
+Context:
+{context}
+
+Question: {question}"""
+
+SINGLE_AGENT_V2 = """Answer the question using ONLY the information in the context and the question.
+If the answer can be calculated from numbers in the context or the question, calculate it:
+state the numbers you used and the result. You may use standard financial formulas.
+When you mention a number or date from the context, write it exactly as it appears in the context.
+If the information needed is not in the context, say "The context does not provide this information."
+Do not add any outside knowledge. Answer in at most three plain sentences, no Markdown.
+
+Context:
+{context}
+
+Question: {question}"""
+
+SINGLE_AGENT_V3 = """You answer financial questions using only the supplied evidence and the numbers given in the question.
+Respect company, reporting period, currency and scale.
+If the answer can be calculated from the evidence or the question, calculate it; standard financial formulas are allowed.
+If the information needed is missing, set answer to "insufficient evidence".
+Do not invent facts or causal explanations, and do not add outside knowledge.
+
+Return a JSON object with these keys:
+- "answer": the concise final value or statement only (for example "940000000 EUR", "Yes", or "Q2 2022 and Q3 2022")
+- "explanation": a brief evidence-backed rationale, at most two sentences
+- "evidence_ids": the IDs (shown in square brackets) of the evidence you used
+
+Evidence:
+{context}
+
+Question: {question}"""
+
+SINGLE_AGENT_V4 = """Answer the financial question below. The evidence comes first; the instructions follow the question.
+
+Evidence:
+{context}
+
+Question: {question}
+
+Instructions:
+- Answer using only the evidence above and the numbers given in the question. Respect company, reporting period, currency and scale.
+- If the answer can be calculated from the evidence or the question, calculate it; standard financial formulas are allowed.
+- If the information needed is missing, set "answer" to "insufficient evidence".
+- Do not invent facts or causal explanations, and do not add outside knowledge.
+- Write in English, even if the evidence is in another language.
+- Very long evidence may have been shortened; shortened passages end with "[truncated]".
+
+Return a JSON object with these keys, in this order:
+- "explanation": a brief evidence-backed rationale, at most two sentences
+- "answer": the concise final value or statement only (for example "940000000 EUR", "Yes", or "Q2 2022 and Q3 2022")
+- "evidence_ids": the IDs (shown in square brackets) of the evidence you used"""
+
+SINGLE_AGENT_V5 = """Answer the financial question below. The evidence comes first; the instructions follow the question.
+
+Evidence:
+{context}
+
+Question: {question}
+
+Instructions:
+- Answer using only the evidence above and the numbers given in the question. Respect company, reporting period, currency and scale.
+- If the answer can be calculated from the evidence or the question, calculate it; standard financial formulas are allowed.
+- For a question about a date range (for example "from 2022-03-01 to 2022-05-31"), evidence dated within that range counts; the evidence does not need to cover the whole period.
+- If the information needed is missing, set "answer" to "insufficient evidence".
+- Do not invent facts or causal explanations, and do not add outside knowledge.
+- Write in English, even if the evidence is in another language.
+- Very long evidence may have been shortened; shortened passages end with "[truncated]".
+
+Return a JSON object with these keys, in this order:
+- "explanation": a brief evidence-backed rationale, at most two sentences
+- "answer": the concise final value or statement only (for example "940000000 EUR", "Yes", or "Q2 2022 and Q3 2022")
+- "evidence_ids": the IDs of the evidence you used, exactly as shown in square brackets at the start of each evidence item"""
+
+SINGLE_AGENT = {"v1": SINGLE_AGENT_V1, "v2": SINGLE_AGENT_V2, "v3": SINGLE_AGENT_V3,
+                "v4": SINGLE_AGENT_V4, "v5": SINGLE_AGENT_V5}[PROMPT_VERSION]
+
+# v3+ answers are JSON (answer_format.py) and cite evidence IDs shown in the context.
+JSON_OUTPUT = PROMPT_VERSION not in ("v1", "v2")
+CONTEXT_WITH_IDS = JSON_OUTPUT
+# v4+: we shorten the context ourselves so Ollama never truncates the prompt.
+FIT_CONTEXT = PROMPT_VERSION not in ("v1", "v2", "v3")
+# v5+: "(News, date)" headers, so the evidence ID is the only [...] at the line start.
+HEADER_PARENS = PROMPT_VERSION not in ("v1", "v2", "v3", "v4")
+
+# Conservative size estimate for fitting the prompt into num_ctx. Measured on our
+# prompts: ~2.5 chars/token at worst (short, number-heavy tables), >= 3.3 for long news.
+SAFE_CHARS_PER_TOKEN = 3.0
+OUTPUT_RESERVE_TOKENS = 1024        # room for the answer (longest pilot answer: 314 tokens)
+
+
+def single_agent_prompt(question: str, context: str) -> str:
+    """Config 1 and 2: one model sees all contexts joined together."""
+    return SINGLE_AGENT.format(context=context, question=question)
+
+
+def single_agent_input(question: str, contexts: list[dict], num_ctx: int) -> tuple[str, dict]:
+    """Build the full Config 1/2 prompt from context dicts.
+
+    For v4+, shortens the contexts first so the whole prompt fits in num_ctx tokens
+    (see data.fit_contexts). Returns (prompt, info) where info records how much of
+    the context was kept, and info["contexts"] holds the contexts exactly as shown to
+    the model (after shortening), for records.evidence_from.
+    """
+    from data import fit_contexts, join_contexts
+    info = {"context_chars_original": sum(len(c["text"]) for c in contexts),
+            "context_cut": False, "passages_cut": 0}
+    if FIT_CONTEXT:
+        overhead = len(single_agent_prompt(question, join_contexts(
+            [{**c, "text": ""} for c in contexts], with_ids=CONTEXT_WITH_IDS,
+            header_parens=HEADER_PARENS)))
+        budget = int((num_ctx - OUTPUT_RESERVE_TOKENS) * SAFE_CHARS_PER_TOKEN) - overhead
+        contexts, info = fit_contexts(contexts, budget)
+    else:
+        info["context_chars_kept"] = info["context_chars_original"]
+    prompt = single_agent_prompt(question, join_contexts(contexts, with_ids=CONTEXT_WITH_IDS,
+                                                         header_parens=HEADER_PARENS))
+    info["contexts"] = contexts
+    return prompt, info

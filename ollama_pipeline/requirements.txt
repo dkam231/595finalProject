@@ -1,0 +1,15 @@
+# Ollama pipeline (Config 1 and Config 2). Python 3.10 or newer.
+#
+# 1. Install PyTorch FIRST, choosing the CUDA build that matches your GPU driver
+#    (https://pytorch.org/get-started/locally/). Example used on the dev machine:
+#        python -m pip install torch --index-url https://download.pytorch.org/whl/cu132
+#    torch is deliberately NOT listed here: a plain "pip install torch" on Windows
+#    installs a CPU-only build, and CUDA builds are not on PyPI.
+#
+# 2. Then install the rest:
+#        python -m pip install -r ollama_pipeline/requirements.txt
+#
+# Versions are the ones the experiments were run with (torch 2.15.0+cu132).
+ollama==0.6.3
+lettucedetect==0.2.3
+transformers==5.22.2

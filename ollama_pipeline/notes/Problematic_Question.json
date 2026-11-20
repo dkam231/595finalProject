@@ -1,0 +1,44 @@
+[
+{"question": "Based on the Debt-to-Equity ratios calculated, which company is the least reliant on debt for financing among DoorDash, MercadoLibre, Microchip Technology, and Texas Instruments?",
+        "answers": [
+            {
+                "answer": "DoorDash",
+                "explanation": "The total liabilities of DoorDash calculated on December 31, 2022, is -169000000 USD, indicating no reliance on debt.(Total Borrowings = (6585000000 - 6754000000) = -169000000)Since DoorDash has negative debt, it is the least reliant on debt for financing.",
+                "source": [
+                    "FinancialTable-cf7385750977aee1591697c80433a639",
+                    "FinancialTable-fca74118d3027e4fa2e386b5ceff0e78"
+                ]
+            }
+        ],
+        "uuid": "ef700fbcad412865b563e2d27b626da2",
+        "type": "FinancialTable",
+        "subtask": [
+            "Extraction",
+            "Sorting",
+            "Calculation",
+            "LogicalReasoning"
+        ]
+      
+},
+{"Company": "DoorDash",
+        "Symbol": "DASH",
+        "Date": "2022-12-31",
+        "Interval": "Quarter",
+        "indicator_name": "totalShareholderEquity",
+        "indicator_value": "6754000000",
+        "unit": "USD",
+        "type": "FinancialTable",
+        "uuid": "FinancialTable-cf7385750977aee1591697c80433a639"
+        },
+    {
+        "Company": "DoorDash",
+        "Symbol": "DASH",
+        "Date": "2022-12-31",
+        "Interval": "Year",
+        "indicator_name": "totalShareholderEquity",
+        "indicator_value": "6754000000",
+        "unit": "USD",
+        "type": "FinancialTable",
+        "uuid": "FinancialTable-fca74118d3027e4fa2e386b5ceff0e78"
+    }
+]

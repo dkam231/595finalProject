@@ -8,7 +8,7 @@ three agent configurations:
 | Config | Description | Status |
 |---|---|---|
 | **1. Single agent** | One model answers the question from all its contexts. Baseline. | Implemented (`run_baseline.py`, prompt v5, shared output format); final runs pending |
-| **2. Single agent + guard** | Same as 1, plus **LettuceDetect**. If a hallucination is detected, the model is re-prompted. | Detector wrapper `guard.py` done; retry loop `run_guard.py` next |
+| **2. Single agent + guard** | Same as 1, plus **LettuceDetect**. If a hallucination is detected, the model is re-prompted (at most 2 times); a retry replaces the answer only if it passes detection. | Implemented (`run_guard.py`, re-prompt r1, normalization n1); runs after Config 1 |
 | **3. Multi-agent** | Sentiment agent (News), technical agent (StockPrice), financial agent (FinancialTable), then an aggregator agent writes the final answer. | Logic exists in the root `systems.py`; to be ported here (section 2.4) |
 
 Evaluation: answer accuracy against the FinTMMBench gold answers, exact match and numerical error for
@@ -49,8 +49,10 @@ Open questions and findings that need team decisions are collected in [`DISCUSSI
     ├── answer_format.py           # JSON answer schema, parse_answer(), evidence-ID matching
     ├── records.py                 # shared output record format for all configs (section 7)
     ├── guard.py                   # LettuceDetect wrapper for Config 2: detect()
+    ├── normalize.py               # canonical numbers and dates before detection (Config 2)
     ├── make_subset.py             # creates the subsets (run once; refuses to overwrite)
     ├── run_baseline.py            # Config 1
+    ├── run_guard.py               # Config 2 (reuses Config 1 answers as attempt 1)
     ├── tests/                     # checks (section 10)
     │   ├── check_ctx.py           #   num_ctx: Ollama truncation and GPU placement per model
     │   ├── check_truncation.py    #   which end of a too-long prompt Ollama drops
@@ -93,7 +95,7 @@ All three configurations generate their answers here, with the **same backend (O
 (oracle sources, shortened the same way) and the same settings**. Otherwise a difference between
 Config 1 and Config 3 could come from the backend or the retrieval instead of the architecture.
 The root code stays in the repository as reference (and for a possible retrieval extension).
-*This still needs the team's agreement (`DISCUSSION.md`).*
+*This still needs the team's agreement (`DISCUSSION.md` item 1).*
 
 ### 2.2 Already taken over from the root code
 
@@ -294,6 +296,24 @@ python run_baseline.py --subset subsets/long_context.json   # 10 long news quest
 python run_baseline.py --subset subsets/all_text.json       # all 5,255 questions (~8-9 h, estimate)
 ```
 
+Config 2 afterwards, on the same subsets (it reuses the Config 1 answers, see 5.1):
+
+```powershell
+python run_guard.py
+python run_guard.py --subset subsets/long_context.json
+python run_guard.py --subset subsets/all_text.json
+```
+
+Both in one go (the second starts only if the first finished without error):
+
+```cmd
+python run_baseline.py --subset subsets/all_text.json && python run_guard.py --subset subsets/all_text.json
+```
+
+`run_guard.py` does not run Config 1 itself: questions without a Config 1 answer are skipped with a
+message. Config 2 settings (retries for refusals, threshold, re-prompt text) are still open
+(`DISCUSSION.md` item 3); Config 1 can be run before they are decided.
+
 Each subset gets its own `cohort_id`, so each is a separate results file
 (`outputs/results/baseline/<model>/<subset>-<hash>.jsonl`). The 100-question subset is run separately
 even though `all_text` contains it: Config 3 is compared on that subset, and evaluation pairs answers
@@ -313,6 +333,43 @@ within one cohort.
 
 Time per question on the dev machine (8 GB GPU): a few seconds, more for long news articles.
 Models are run one after another (section 8.4).
+
+### 5.1 Config 2 (`run_guard.py`)
+
+For each question:
+
+1. **Attempt 1** is Config 1's answer, reused unchanged: same prompt, model, seed and settings, so
+   both configurations start from the identical answer and every difference comes from the guard.
+   Its tokens and generation time are copied from the Config 1 record, so the cost is still complete.
+2. **Detect**: LettuceDetect checks answer + explanation (`claim_text`) against the evidence the model saw.
+   Numbers and dates are first written in one canonical form in the evidence, question and answer
+   (`normalize.py`: `5,018,000,000` / `$683 million` / `June 30, 2022` → `5018000000` / `683000000` /
+   `2022-06-30`), only in the copies given to the detector. Without this, LettuceDetect flagged correct
+   answers that wrote numbers or dates differently from the evidence (4 of 5 in the first real test).
+3. **Retry** if flagged (or the answer is empty): a new prompt with the same evidence and question plus
+   the previous answer and the unsupported spans (`prompts.GUARD_REPROMPT_R1`). At most `--max-retries`
+   (default **2**) re-prompts, each built from the latest attempt; stop at the first attempt that passes.
+4. **Final answer**: the retry that passed; if none passed, **attempt 1** (the Config 1 answer).
+   In the first real test, "last attempt" turned a corrected explanation back into a wrong one, and the
+   detector cannot verify computed values, so a still-flagged retry is not trusted over the original.
+
+Known limits: LettuceDetect only checks whether text appears in the evidence, so **computed values**
+(differences, ratios, per-share values) are still flagged after normalization. A refusal contains no
+numbers and passes easily, so a correct computed answer can be replaced by `"insufficient evidence"`.
+Count these cases (`guard.answer_changed` with a refusal as final) against the gold answers.
+
+- Config 1 must be run first on the same subset with the same settings (same `cohort_id`). Questions
+  without a successful Config 1 answer are skipped with a message. `--baseline-dir` points to another
+  results root if needed.
+- The retry prompt is longer (previous answer and spans); this is counted in the context budget, so for
+  long news questions the retry sees slightly shorter evidence (about 1,000 characters less). Each
+  attempt records its own `ctx_info`; the record's `evidence` is what the final attempt saw.
+- The same seed with a different prompt gives a different answer, so retries do not need a new seed.
+- A results file holds one set of guard settings (`--max-retries`, `--min-confidence`, re-prompt and
+  normalization version, final policy); the script refuses to mix them. Use another `--out-dir` to try
+  other settings.
+- LettuceDetect and the Ollama model share the GPU. The script prints `ollama ps` after loading each
+  model: PROCESSOR should be `100% GPU` (watch Phi, the largest at `num_ctx` 20480).
 
 ---
 
@@ -393,6 +450,11 @@ Ollama drops the beginning of a too-long prompt (`tests/check_truncation.py`).
 All models get exactly the same prompt. If a prompt changes, bump `PROMPT_VERSION` and re-run the affected
 experiments. Config 3 agent prompts should be added here too.
 
+**Config 2 re-prompt** (`REPROMPT_VERSION`, versioned like the prompts): `guard_reprompt_input(question,
+contexts, feedback, num_ctx)` with `feedback = guard_feedback(previous_generation, detection)`.
+**r1** (current) is the v5 prompt with, between the question and the instructions, the previous answer and
+the spans LettuceDetect marked as unsupported, plus one instruction to fix or remove them.
+
 ### `answer_format.py`
 
 ```python
@@ -433,13 +495,16 @@ See `run_baseline.py` for a complete example.
 from guard import detect
 
 r = detect(contexts, question, answer)        # contexts: dicts from build_contexts() or strings
+r = detect(contexts, question, answer, normalize=True)   # Config 2: canonical numbers/dates first
 r["flagged"], r["spans"], r["n_chunks"], r["input_tokens"], r["over_limit"], r["latency_s"]
 ```
 
 - Uses `KRLabsOrg/lettucedect-base-modernbert-en-v1` (4K-token input), loaded once on the GPU with a
   warm-up call (the first GPU prediction takes ~15 s and is not counted in `latency_s`).
 - Relies on LettuceDetect's built-in auto-chunking. Known issues on our data (truncated long articles,
-  reformatted numbers and calculations flagged, reasoning errors missed): `DISCUSSION.md` item 4.
+  reformatted numbers and calculations flagged, reasoning errors missed): `DISCUSSION.md` item 10.
+- `normalize=True` (`normalize.py`) writes numbers and dates in one form in the evidence, question and
+  answer before detection, so format differences are not flagged; spans then refer to `checked_answer`.
 - `over_limit` marks inputs over 4K tokens, so they can be analysed separately.
 
 ---
@@ -492,6 +557,15 @@ Each generation (`final` and every item of `generations`):
 | `raw_output` | the model's text, unchanged |
 | `parsed_answer` | `answer`, `explanation`, `evidence_ids` (matched to real IDs), `cited_evidence_ids` (as written), `invalid_evidence_ids`, `parse_status` (`json` / `plain_text` / `unfinished_reasoning` / `empty`) |
 | `input_tokens`, `output_tokens`, `latency_s`, `prompt_chars`, `truncated` | per call |
+
+**Config 2 additions.** Each generation has `detection` (`flagged`, `spans`, `n_chunks`, `input_tokens`,
+`over_limit`, `latency_s`, `empty_answer`, `needs_retry`, `normalized`, `checked_answer` = the normalized
+text the spans refer to) and `ctx_info`; attempt 1 has `reused_from_baseline: true`. The record has
+`guard`: the settings (`detector`, `min_confidence`, `max_retries`, `reprompt_version`, `normalize`,
+`final_policy: "passing_retry_else_first"`, `attempt_1: "reused_from_baseline"`) and the outcome
+(`attempts`, `final_attempt`, `retried`, `answer_changed`, `flagged_first`, `flagged_final`,
+`stop_reason`: `passed` / `max_retries`, `detection_latency_s`). `evidence` and `ctx_info` belong to the
+final attempt. `observed_latency_s` = Config 1's time for attempt 1 + detection + retries.
 
 A new configuration only needs `records.generation_record`, `records.build_record` and
 `records.append`; see the example at the top of `records.py` and `run_baseline.py`.
@@ -596,7 +670,7 @@ are thresholds from the question or computed values, so this needs manual review
 Pilots with prompt v2 found more: questions missing a needed price or EPS, gold answers using non-standard
 formulas, and self-contradictory gold answers. Later pilots added more examples (Lululemon matched to
 "Lulu Group" news, an Airbnb current ratio without the needed values, a P/E ratio computed from
-grossProfit). Many refusals are therefore correct (`DISCUSSION.md` item 1); accuracy should be reported
+grossProfit). Many refusals are therefore correct (`DISCUSSION.md` item 4); accuracy should be reported
 with this in mind.
 
 ### 9.4 Context formatting
@@ -618,6 +692,7 @@ relative to the current folder).
 | `python tests/check_ctx.py [--subset PATH]` | longest prompts: truncation, `100% GPU` per model | Ollama |
 | `python tests/check_truncation.py` | which end of a too-long prompt Ollama keeps (the end) | Ollama |
 | `python tests/test_lettucedetect.py` | LettuceDetect loads and flags a wrong number | GPU |
+| `python normalize.py` | number and date normalization on 19 examples | no |
 | `python guard.py` | `detect()` on short examples and on the end of a truncated long article | GPU |
 | `python tests/check_detector_fit.py` | exact LettuceDetect input length per question; writes `subsets/detector_tokens.json` | tokenizer only |
 | `python tests/test_detector_cases.py` | 21 answers with known labels: false alarms and misses | GPU |
@@ -632,9 +707,13 @@ relative to the current folder).
 - [x] Own context shortening, so Ollama never truncates and every question can be run
 - [x] Shared output record format (`records.py`), aligned with the root evaluation code
 - [x] LettuceDetect wrapper (`guard.py`) and detector tests
-- [ ] Team agreement on the merge plan (section 2) and the open items in `DISCUSSION.md`
+- [x] Config 2: retry loop (`run_guard.py`): 2 retries, a retry is final only if it passes, attempt 1
+      reused from Config 1, numbers and dates normalized before detection
+- [x] Configs 1 and 2 tested on 20 mixed questions x 3 models (`DISCUSSION.md` item 3)
+- [ ] Team decisions in `DISCUSSION.md` Part 1: merge plan, freeze prompt v5, Config 2 choices
+      (refusals, threshold, re-prompt r1), answerability labels, evaluation adapter
 - [ ] Final Config 1 runs: 100-question subset, long-context slice, all 5,255 questions
-- [ ] Config 2: retry loop (`run_guard.py`); retry count and re-prompt text to agree on
+- [ ] Final Config 2 runs (after the Config 2 choices are fixed)
 - [ ] Config 3: port specialists and aggregator into `run_multiagent.py` (section 2.4)
 - [ ] Evaluation adapter on the shared records (section 2.4): accuracy, exact match, numerical error,
       HHEM-2.1-Open, manual review (separate refusals from wrong answers; flag gold answers that need

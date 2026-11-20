@@ -143,6 +143,28 @@ def single_agent_prompt(question: str, context: str) -> str:
     return SINGLE_AGENT.format(context=context, question=question)
 
 
+def _fit_and_build(build, contexts: list[dict], num_ctx: int) -> tuple[str, dict]:
+    """Shorten contexts so build(joined_context) fits in num_ctx tokens, then build it.
+
+    build: function from the joined context text to the full prompt. Everything in the
+    prompt besides the evidence (template, question, Config 2 feedback) counts against
+    the budget, so Ollama never truncates.
+    """
+    from data import fit_contexts, join_contexts
+    info = {"context_chars_original": sum(len(c["text"]) for c in contexts),
+            "context_cut": False, "passages_cut": 0}
+    if FIT_CONTEXT:
+        overhead = len(build(join_contexts([{**c, "text": ""} for c in contexts],
+                                           with_ids=CONTEXT_WITH_IDS, header_parens=HEADER_PARENS)))
+        budget = int((num_ctx - OUTPUT_RESERVE_TOKENS) * SAFE_CHARS_PER_TOKEN) - overhead
+        contexts, info = fit_contexts(contexts, budget)
+    else:
+        info["context_chars_kept"] = info["context_chars_original"]
+    prompt = build(join_contexts(contexts, with_ids=CONTEXT_WITH_IDS, header_parens=HEADER_PARENS))
+    info["contexts"] = contexts
+    return prompt, info
+
+
 def single_agent_input(question: str, contexts: list[dict], num_ctx: int) -> tuple[str, dict]:
     """Build the full Config 1/2 prompt from context dicts.
 
@@ -151,18 +173,52 @@ def single_agent_input(question: str, contexts: list[dict], num_ctx: int) -> tup
     the context was kept, and info["contexts"] holds the contexts exactly as shown to
     the model (after shortening), for records.evidence_from.
     """
-    from data import fit_contexts, join_contexts
-    info = {"context_chars_original": sum(len(c["text"]) for c in contexts),
-            "context_cut": False, "passages_cut": 0}
-    if FIT_CONTEXT:
-        overhead = len(single_agent_prompt(question, join_contexts(
-            [{**c, "text": ""} for c in contexts], with_ids=CONTEXT_WITH_IDS,
-            header_parens=HEADER_PARENS)))
-        budget = int((num_ctx - OUTPUT_RESERVE_TOKENS) * SAFE_CHARS_PER_TOKEN) - overhead
-        contexts, info = fit_contexts(contexts, budget)
+    return _fit_and_build(lambda ctx: single_agent_prompt(question, ctx), contexts, num_ctx)
+
+
+# ---------------------------------------------------------------- Config 2 re-prompt
+#
+# Version history
+# r1  The v5 prompt (same evidence, question and instructions) plus, between the
+#     question and the instructions, the previous answer and the parts LettuceDetect
+#     marked as unsupported, and one extra instruction to fix or remove them.
+#     Used for every retry (attempt 2, 3, ...), always built from the latest attempt.
+
+REPROMPT_VERSION = "r1"
+
+_V5_SPLIT = "Question: {question}\n\nInstructions:\n"
+GUARD_REPROMPT_R1 = SINGLE_AGENT_V5.replace(
+    _V5_SPLIT,
+    "Question: {question}\n\n{feedback}\n\nInstructions:\n"
+    "- Answer again. Fix or remove the unsupported parts of your previous answer; keep only what "
+    "the evidence supports. Do not repeat an unsupported claim in other words.\n")
+assert GUARD_REPROMPT_R1 != SINGLE_AGENT_V5, "v5 template changed: update GUARD_REPROMPT_R1"
+
+
+def guard_feedback(previous: dict, detection: dict) -> str:
+    """Feedback block for a retry. previous: a generation record (records.generation_record)."""
+    import json
+    parsed = previous["parsed_answer"]
+    if parsed.get("parse_status") == "json":
+        prev = json.dumps({"explanation": parsed.get("explanation", ""),
+                           "answer": parsed.get("answer", "")}, ensure_ascii=False)
     else:
-        info["context_chars_kept"] = info["context_chars_original"]
-    prompt = single_agent_prompt(question, join_contexts(contexts, with_ids=CONTEXT_WITH_IDS,
-                                                         header_parens=HEADER_PARENS))
-    info["contexts"] = contexts
-    return prompt, info
+        prev = (previous.get("raw_output") or "").strip()[:2000] or "(empty)"
+    spans = [s["text"].strip() for s in detection.get("spans", []) if s.get("text", "").strip()]
+    if spans:
+        listed = "\n".join(f'- "{t}"' for t in dict.fromkeys(spans))       # unique, in order
+        problem = f"These parts of your previous answer are not supported by the evidence:\n{listed}"
+    else:
+        problem = "Your previous answer was empty or not in the required JSON format."
+    return f"Your previous answer:\n{prev}\n\n{problem}"
+
+
+def guard_reprompt_input(question: str, contexts: list[dict], feedback: str,
+                         num_ctx: int) -> tuple[str, dict]:
+    """Config 2 retry prompt. contexts: the question's FULL contexts (build_contexts);
+    they are shortened again with the feedback counted in the budget."""
+    if PROMPT_VERSION != "v5":
+        raise ValueError("GUARD_REPROMPT_R1 extends prompt v5; add a re-prompt for "
+                         f"{PROMPT_VERSION} before running Config 2")
+    return _fit_and_build(lambda ctx: GUARD_REPROMPT_R1.format(
+        context=ctx, question=question, feedback=feedback), contexts, num_ctx)

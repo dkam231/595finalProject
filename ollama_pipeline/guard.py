@@ -6,6 +6,10 @@ Hallucination detection with LettuceDetect, shared by Config 2 (single agent + g
     r["flagged"], r["spans"], r["n_chunks"], r["over_limit"], r["latency_s"]
 
 `contexts` can be the dicts from data.build_contexts() or plain strings.
+detect(..., normalize=True) first writes numbers and dates in one canonical form in
+the evidence, question and answer (normalize.py), so "5,018,000,000" or "$683 million"
+is not flagged only because the evidence writes "5018000000" / "683000000".
+Config 2 uses it; the default (False) keeps earlier analyses unchanged.
 
 Long inputs: we rely on LettuceDetect's built-in auto-chunking
 ---------------------------------------------------------------
@@ -29,6 +33,8 @@ from functools import lru_cache
 
 from lettucedetect.detectors.prompt_utils import PromptUtils
 from lettucedetect.models.inference import HallucinationDetector
+
+from normalize import NORMALIZE_VERSION, normalize as normalize_text
 
 DETECTOR_MODEL = "KRLabsOrg/lettucedect-base-modernbert-en-v1"
 MAX_LENGTH = 4096          # ModernBERT detector input limit (tokens)
@@ -59,7 +65,7 @@ def input_tokens(passages: list[str], question: str, answer: str) -> int:
 
 
 def detect(contexts: list, question: str, answer: str,
-           min_confidence: float = MIN_CONFIDENCE) -> dict:
+           min_confidence: float = MIN_CONFIDENCE, normalize: bool = False) -> dict:
     """Run LettuceDetect on an answer.
 
     Returns:
@@ -71,9 +77,15 @@ def detect(contexts: list, question: str, answer: str,
         latency_s     detection time only (for the cost comparison)
     """
     passages = [c["text"] if isinstance(c, dict) else c for c in contexts]
+    extra = {}
+    if normalize:
+        # Only the detector's copies change; spans then refer to checked_answer.
+        passages = [normalize_text(p) for p in passages]
+        question, answer = normalize_text(question), normalize_text(answer)
+        extra = {"normalized": NORMALIZE_VERSION, "checked_answer": answer}
     if not answer.strip():
         return {"flagged": False, "spans": [], "n_chunks": 0, "input_tokens": 0,
-                "over_limit": False, "latency_s": 0.0}
+                "over_limit": False, "latency_s": 0.0, **extra}
 
     detector = get_detector()
     # Bookkeeping for analysis (not counted in latency_s).
@@ -92,6 +104,7 @@ def detect(contexts: list, question: str, answer: str,
         "input_tokens": n_tok,
         "over_limit": n_tok > MAX_LENGTH,
         "latency_s": round(latency, 3),
+        **extra,
     }
 
 

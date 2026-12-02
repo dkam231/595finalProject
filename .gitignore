@@ -16,6 +16,18 @@ env/
 .env.*
 !.env.example
 .ipynb_checkpoints/
+
+# SSH keys and private-key containers must stay local.
+.ssh/
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
+*.pem
+*.key
+*.ppk
+*.p12
+*.pfx
 data/
 
 # Downloaded model weights and local model caches.

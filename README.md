@@ -151,15 +151,15 @@ detector packages are optional so data preparation does not install GPU software
 | Dense retrieval | `sentence-transformers`, `faiss-cpu`, local embedding checkpoint |
 
 No minimum GPU memory has been measured. Memory includes weights, KV cache,
-context, temporary buffers, and optional detectors. GGUF defaults to CPU
-(`n_gpu_layers: 0`) and four threads. Set threads within your scheduler allocation.
-To use a GPU, build the CUDA backend and set `n_gpu_layers: -1` or a smaller layer
-count. Installing CUDA PyTorch alone does not enable CUDA in llama.cpp.
+context, temporary buffers, and optional detectors. The local configuration requires
+CUDA inference and sets `n_gpu_layers: -1` for full layer offload. The native
+backend verifies its full-offload log before accepting requests. Set CPU threads
+within your scheduler allocation; CPU orchestration still accompanies CUDA work.
+Installing CUDA PyTorch alone does not enable CUDA in llama.cpp.
 
-HF loading selects CUDA if available, otherwise CPU, unless `models.device` is
-explicit. It uses FP16 on CUDA and FP32 on CPU, without automatic quantization.
-Only one base LLM is held at a time. Detectors default to CPU to reduce GPU
-competition. `inspect` reports available RAM and, when PyTorch is present, GPU
+With `models.require_gpu: true`, HF loading requires CUDA and fails if unavailable.
+It uses FP16 on CUDA without automatic quantization. Only one base LLM is held
+at a time. Optional HHEM and dense embedding inference are configured for CUDA. `inspect` reports available RAM and, when PyTorch is present, GPU
 availability/memory. It does not guarantee a particular model will fit. GPU
 inspection via PyTorch is unavailable in a GGUF-only environment without torch.
 
@@ -230,7 +230,7 @@ not loaded, even if checkpoint metadata advertises vision support.
 compatible environment if one already exists. Otherwise:
 
 ```bash
-cd /path/to/595finalProject
+cd ~/595finalProject
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
@@ -238,7 +238,7 @@ python -m pip install -r requirements.txt
 ```
 
 The existing native executable was found at
-`/path/to/home/.local/src/llama.cpp-b9148/build/bin/llama-server`. Its local build
+`~/.local/src/llama.cpp-b9148/build/bin/llama-server`. Its local build
 metadata identifies CUDA 12.8.2 and architecture 70, matching the V100 allocation
 reported by the user. The updated `models.gguf.backend: auto` prefers this native
 executable, using standard-library local HTTP calls, without requiring
@@ -279,7 +279,8 @@ python -m pip install torch transformers accelerate sentencepiece huggingface_hu
 
 For a CUDA PyTorch build, use the installation command appropriate to your
 server from the [official PyTorch installer](https://pytorch.org/get-started/locally/).
-The detector CPU default also works independently of the GGUF GPU backend.
+Optional HHEM and dense embeddings need a CUDA-enabled PyTorch installation.
+The native GGUF CUDA backend works independently of PyTorch.
 
 Optional dense retrieval:
 
@@ -298,8 +299,8 @@ python -m pytest -q
 
 Skip the torch command in a GGUF-only environment. The unit tests use mocked
 inference and synthetic financial data; they do not load/download a checkpoint.
-The required tests have been written but **have not been executed**. After choosing
-a working environment, capture exact resolved versions for reproduction:
+The suite passed **32 tests** on November 13, 2026. These are CPU unit/contract
+checks, not real-model GPU validation. Capture exact resolved versions for reproduction:
 
 ```bash
 mkdir -p artifacts
@@ -321,7 +322,7 @@ server. The actual preparation report records observed counts and exclusions.
 ### The download command
 
 ```bash
-cd /path/to/595finalProject
+cd ~/595finalProject
 source .venv/bin/activate
 python main.py prepare --download
 ```
@@ -499,7 +500,7 @@ In the existing `detectors` section of `config.yaml`, set:
 ```yaml
 hhem_path: detectors/hhem
 hhem_foundation_path: detectors/hhem-foundation
-device: cpu
+device: cuda
 trust_local_code: true
 ```
 
@@ -807,9 +808,9 @@ compare the same ID in baseline and the treatment **within the same cohort**.
 After environment installation and any missing detector downloads, use:
 
 ```bash
-cd /path/to/595finalProject
+cd ~/595finalProject
 source .venv/bin/activate
-export MODEL_ROOT=/path/to/home/models
+export MODEL_ROOT="$HOME/models"
 python main.py inspect
 python main.py prepare --download
 # Inspect data/processed/dataset_report.json and correct/validate schema adapters first.
@@ -861,7 +862,7 @@ results. Caches improve repeatability but do not replace those records.
 | Multiple checkpoints for a family | Select one original external path explicitly in YAML. |
 | GGUF unknown architecture or unsupported chat template | Install a backend supporting that checkpoint and inspect its model card. Do not rename a file or silently swap models. Qwen3.5 compatibility remains unverified. |
 | CUDA unavailable | Check the allocated node, server CUDA setup, PyTorch build when used, and separately the llama.cpp CUDA build. |
-| GPU out of memory | Reduce context/output limits or GPU layers, keep detectors on CPU, and run a smaller checkpoint only as a separately named condition. Limit size changes total work, not a single prompt's memory. |
+| GPU out of memory | Reduce context/output limits or use a separately documented GPU/checkpoint condition. GPU-required mode rejects partial layer offload and CPU fallback. Limit size changes total work, not a single prompt's memory. |
 | Slow CPU inference | Allocate appropriate CPU resources, set threads within the allocation, reduce the subset, or move to an allocated GPU. Do not run heavy inference on a shared login node. |
 | Download failure | Check GitHub connectivity/rate limits. Reuse the pinned commit. `prepare --download` resumes known files; partial files are downloaded again. |
 | Missing dataset / unknown schema | Verify the four raw paths; inspect dataset_report or the stated top-level failure; adjust explicit aliases/adapters and re-prepare. No official-schema validation was performed here. |
@@ -899,8 +900,8 @@ still require careful review.
 No upper-memory bounds, throughput, latency, detector calibration, or measured
 performance improvement has been established. No real model or detector experiment
 has been run by the implementation author. The user has downloaded raw data;
-the corrected preprocessing and new schema regression tests remain unexecuted
-by the author.
+the corrected preprocessing still needs real-data server validation. The synthetic
+schema regression tests pass as part of the 32-test unit/contract suite.
 
 ## 19. Results and conclusions
 
@@ -911,7 +912,7 @@ by the author.
 | FinTMMBench downloader and normalization | Raw files present; schema inspected; corrected preparation unexecuted |
 | Baseline / multi-agent execution | Unexecuted |
 | HHEM checkpoint | Missing from audited model tree |
-| Unit/contract tests | Written; new schema regression test not run by author |
+| Unit/contract tests | 32 passed; synthetic data and mocked inference |
 | Baseline notebook | Written; no cells executed or measurements inserted |
 | Accuracy, hallucination rates and timing | Unavailable |
 | Human labels | None |
@@ -959,7 +960,7 @@ remain N/A. Old/stale evaluation summaries are not used as current results.
 The first baseline sequence, after activating your server environment, is:
 
 ```bash
-cd /path/to/595finalProject
+cd ~/595finalProject
 python main.py inspect
 python main.py prepare
 # Review dataset_report.json: the old failed preparation must be replaced.
@@ -972,8 +973,8 @@ python main.py report --model qwen --output artifacts/study
 Use `prepare --download` only when raw files are absent. The present raw download
 does not need to be repeated to fix normalization. Start with ten selected
 examples; inspect completion/exclusion counts and traces before increasing the
-limit. The current GGUF configuration uses CPU; follow section 6 to enable CUDA
-on an allocated GPU. Baseline does not require HHEM. Missing
+limit. The current GGUF configuration requires full CUDA layer offload on an
+allocated GPU. Baseline does not require HHEM. Missing
 HHEM simply leaves independent support metrics unavailable.
 
 The notebook now selects numbered Bash launches using `RUN_ID` (for example,
@@ -1008,7 +1009,7 @@ allocator; manually deleting the highest-numbered folders can permit number reus
 Inside an allocated Slurm GPU terminal, activate your existing environment and run:
 
 ```bash
-cd /path/to/595finalProject
+cd ~/595finalProject
 bash train.sh --limit 10
 ```
 
@@ -1146,7 +1147,7 @@ For batch submission, choose your valid account/partition and create the schedul
 bootstrap log directory before submitting:
 
 ```bash
-cd /path/to/595finalProject
+cd ~/595finalProject
 mkdir -p artifacts/logs
 sbatch --account=YOUR_ACCOUNT --partition=YOUR_GPU_PARTITION train.sh --limit 10
 ```
@@ -1191,9 +1192,9 @@ with the selected run. Multiple runs are never automatically combined. Change
 CLI artifacts such as `artifacts/study`.
 
 Numbering, resume metadata and concurrency regression tests are written in
-`tests/test_pipeline.py`. Only static Bash/Python/notebook syntax checks were run
-while authoring this change. No experiments, model loading, preprocessing,
-notebook execution, installations or Slurm submissions were performed.
+`tests/test_pipeline.py` and pass as part of the 32-test suite. Bash syntax checks
+also pass. No real-model experiment, notebook execution, installation or Slurm
+submission was performed during this validation.
 
 ## 23. Live tqdm progress for an active benchmark
 
@@ -1201,7 +1202,7 @@ The experiment launcher prints a line per saved question. A separate optional
 monitor provides live tqdm bars without editing or restarting an active job:
 
 ```bash
-cd /path/to/595finalProject
+cd ~/595finalProject
 python scripts/monitor_progress.py --run run_0002
 ```
 
@@ -1240,5 +1241,80 @@ This helper lives under `scripts/` so adding it does not change the root experim
 modules that an already-running study has fingerprinted. It imports no project
 pipeline code and writes no run artifacts. Core preparation, inference and
 evaluation code were deliberately left unchanged during the active run. Monitor
-regression tests were added to the consolidated test file but not executed by
-the author; only static syntax was checked.
+regression tests pass in the consolidated test suite. They use synthetic files
+and do not inspect or alter an active benchmark.
+
+
+## 24. Qwen thinking and the class Slurm launcher
+
+The local Qwen3.5 configuration now sets:
+
+```yaml
+models:
+  chat_template_kwargs:
+    qwen:
+      enable_thinking: true
+```
+
+This is a model chat-template setting, separate from `reasoning_format: none`,
+which only controls response formatting. The native backend starts Qwen with
+`--reasoning on` and sends the same template options to `/apply-template` and
+`/v1/chat/completions`, keeping token-budget checks consistent with inference.
+The options are included in saved generation settings and cache identity. Other
+families keep their native templates. HF generation forwards these options to
+`apply_chat_template`; GGUF Python bindings reject configured template overrides
+rather than silently ignoring them. Use the native backend for this experiment.
+See the [Qwen model card](https://huggingface.co/Qwen/Qwen3.5-4B#instruct-or-non-thinking-mode)
+and [llama.cpp server documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
+
+`baseline.slurm` requests account `cse595f26_class`, QOS `class`, partition `gpu`,
+one V100, eight CPUs, 32 GB RAM, and up to 24 hours. It uses the existing
+`~/.conda/envs/finalProject/bin/python` and loads `cuda/12.8.2` through
+`train.sh`. Override `BASELINE_PYTHON` or Slurm resource flags at submission if
+needed. This script runs baseline only, sequentially for Qwen, Phi, and Llama,
+using all selected questions by default. No installations or downloads occur.
+
+To submit a NEW numbered run yourself:
+
+```bash
+cd ~/595finalProject
+mkdir -p artifacts/logs
+sbatch baseline.slurm
+```
+
+For a short Qwen validation first:
+
+```bash
+sbatch baseline.slurm --model qwen --limit 10
+```
+
+Scheduler stdout/stderr go to `artifacts/logs/595-baseline-JOBID.out` and `.err`.
+When the job starts, `train.sh` reserves the next `artifacts/runs/run_NNNN` and
+routes all model outputs and attempt logs there. No old run is resumed by default.
+Resume only a run created under the current source/settings, using
+`sbatch baseline.slurm --resume run_NNNN`. The earlier thinking-enabled run_0002
+has a different source/config fingerprint and remains a separate experiment.
+
+Inspect output token counts, finish reasons, and `parsed_answer.parse_status`
+after the short run. Qwen thinking is enabled; the output budget remains 1,024
+tokens. The earlier observed unfinished-reasoning truncation can therefore recur;
+this change does not promise faster or complete responses.
+Phi-4-mini-reasoning has no Qwen template override here, so its output budget and
+completion behavior need their own validation. No Slurm job was submitted when
+this launcher was written. PDF and YAML files remain local and ignored by Git.
+
+
+The local config sets `models.device: cuda`, `models.require_gpu: true`,
+`models.gguf.backend: server`, and `models.gguf.n_gpu_layers: -1`. GPU-required
+mode checks for a CUDA runtime before loading GGUF weights, verifies native
+logs report every model layer offloaded, and rejects HF CPU fallback.
+`detectors.device: cuda` configures optional HHEM; `retrieval.device: cuda` applies
+to dense embedding inference when a local embedding checkpoint is available.
+
+This is a GPU inference policy, not an entirely GPU-resident pipeline. Existing
+TF-IDF retrieval, FAISS CPU index operations, JSON/YAML handling, tokenization,
+filtering, report statistics, and disk I/O still use CPU resources. Dense retrieval
+is not required by this config and does not download an embedding checkpoint.
+The current baseline retains its lexical retrieval condition when no embedding
+is installed. GPU retrieval would be a separate implementation and experiment
+condition. No job has been submitted to validate these runtime settings.

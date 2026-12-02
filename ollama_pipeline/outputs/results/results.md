@@ -1,6 +1,6 @@
 # Results: Config 1 and Config 2 (100-question subset + 10 long-context questions)
 
-Run notes for the evaluation. They describe **what was run and how Config 2 behaved**; accuracy and hallucination rates are left to the evaluation (manual review + HHEM-2.1-Open). Field reference: [README section 7](../README.md#7-output-format); loader: [`samples/read_results.py`](../samples/read_results.py).
+Run notes for the evaluation. They describe **what was run and how Config 2 behaved**; accuracy and hallucination rates are left to the evaluation (manual review + HHEM-2.1-Open). Field reference: [README section 7](../../README.md#7-output-format); loader: [`samples/read_results.py`](../../samples/read_results.py).
 
 ## 1. What was run
 

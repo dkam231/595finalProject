@@ -6,6 +6,7 @@ scikit-learn>=1.4,<2
 matplotlib>=3.8,<4
 pytest>=8,<10
 tqdm>=4.66,<5
+math-verify[antlr4_13_2]
 # GGUF auto mode reuses the existing native llama-server (no Python binding needed).
 # Optional alternative backend: llama-cpp-python (CPU/CUDA build; see README).
 # Optional HF models / detector backend; install separately as needed:

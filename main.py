@@ -7,6 +7,7 @@ import sys
 import time
 from pathlib import Path
 
+from models import RunDeadlineReached, check_run_deadline
 from utils import (append_jsonl, load_config, manifest, read_jsonl,
                    seed_everything, stable_hash, write_json)
 
@@ -79,8 +80,12 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
         cohort = stable_hash(identity)[:20]
         spec["cohort_id"] = cohort
         spec["hardware"] = hardware()  # Memory availability varies; do not put it in the cohort hash.
-        write_json(Path(cfg["paths"]["artifacts"]) / "results/manifests" / f"{family}-{cohort}.json", spec)
+        manifest_path = Path(cfg["paths"]["artifacts"]) / "results/manifests" / f"{family}-{cohort}.json"
+        previous_systems = json.loads(manifest_path.read_text()).get("systems", []) if manifest_path.exists() else []
+        spec["systems"] = sorted(set(systems).union(previous_systems))
+        write_json(manifest_path, spec)
         runner = ResearchSystems(llm, cfg)
+        saved = 0
         try:
             for system in systems:
                 path = Path(cfg["paths"]["artifacts"]) / "results" / system / family / f"{cohort}.jsonl"
@@ -89,6 +94,7 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
                     old = existing.get(ex["id"])
                     if old and not args.no_cache and (old["status"] in {"ok", "excluded", "invalid"} or not args.retry_errors):
                         continue
+                    check_run_deadline()
                     common = {"cohort_id": cohort, "model": family, "system": system,
                               "example_id": ex["id"], "dataset_version": ex.get("dataset_version"), "task": ex["task"]}
                     if ex["eligibility"] != "eligible":
@@ -98,23 +104,37 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
                         started = time.perf_counter()
                         public = inference_input(ex)
                         try:
-                            documents = retriever.search(public["question"], public)
-                            output = runner.run(system, public, documents)
+                            retrieval_trace = {}
+                            documents = retriever.search(public["question"], public, trace=retrieval_trace)
+                            if cutoff := retrieval_trace.get("extended_cutoff"):
+                                public["cutoff"] = cutoff
+                            required_inputs = tuple(retrieval_trace.get("required_inputs", ()))
+                            output = runner.run(system, public, documents, required_inputs=required_inputs)
                             # Count the shared initial retrieval as one for EVERY architecture.
                             output["retrieval_calls"] += 1
                             output["observed_latency_s"] = time.perf_counter() - started
                             output["initial_evidence"] = documents
+                            if retrieval_trace:
+                                output["retrieval_trace"] = retrieval_trace
                             output["context_status"] = "available" if documents else "empty"
                             output.update(common)
+                        except RunDeadlineReached:
+                            raise
                         except Exception as exc:
                             output = {**common, "status": "error", "error": f"{type(exc).__name__}: {exc}",
                                       "observed_latency_s": time.perf_counter() - started}
                     append_jsonl(path, output)
+                    if output["status"] in {"ok", "excluded", "invalid"}:
+                        saved += 1
                     print(f"{family}/{system} {i + 1}/{len(examples)} {ex['id']}: {output['status']}", flush=True)
                 from collections import Counter
                 latest = {r["example_id"]: r for r in read_jsonl(path, tolerate_partial=True)}
                 receipts.append({"model": family, "system": system, "cohort_id": cohort, "results": str(path),
                                  "status_counts": dict(Counter(r["status"] for r in latest.values()))})
+        except RunDeadlineReached as exc:
+            if not saved:
+                raise ValueError("Checkpoint deadline reached without new saved questions") from exc
+            raise
         finally:
             llm.close()
     return {"runs": receipts, "note": "Generation only; run evaluate separately after releasing model memory."}
@@ -150,6 +170,9 @@ def main(argv: list[str] | None = None) -> int:
             result = report(cfg, args.model)
         print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         return 0
+    except RunDeadlineReached as exc:
+        print(f"{exc}. Saved progress is ready to resume.", file=sys.stderr, flush=True)
+        return 75
     except (ValueError, FileNotFoundError, ImportError, OSError) as exc:
         print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
         return 2

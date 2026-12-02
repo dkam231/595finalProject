@@ -1,0 +1,67 @@
+project:
+  name: 595finalProject
+  seed: 542
+paths:
+  models: ../models
+  data: data
+  artifacts: artifacts
+models:
+  enabled: [qwen, llama, phi]
+  discovery_depth: 7
+  # Set an exact path to resolve ambiguous discoveries. Relative to MODEL_ROOT.
+  checkpoints: {}
+  device: cuda
+  require_gpu: true
+  trust_local_code: false
+  # Qwen3.5 thinking enabled; other families retain their native templates.
+  chat_template_kwargs:
+    qwen:
+      enable_thinking: true
+  gguf:
+    backend: server  # Require the existing CUDA native llama-server.
+    server_path: null  # Set an executable path here or export LLAMA_SERVER.
+    startup_timeout_s: 300
+    request_timeout_s: 1800
+    n_ctx: 8192
+    n_gpu_layers: -1  # Require all model layers on the GPU.
+    n_threads: 4
+generation:
+  temperature: 0.0
+  max_new_tokens: 1024
+data:
+  revision: main  # Downloader resolves this to a commit and records checksums.
+  source: https://github.com/lijunfeng99/FinTMMBench
+  # Explicit schema aliases. Matching ignores case, spaces and underscores.
+  fields:
+    id: [uuid, id, example_id, question_id, qa_id]
+    question: [question, query, q]
+    answer: [answer, ground_truth, gold_answer, a]
+    task: [task, task_type, category, question_type, type]
+    company: [company, ticker, symbol, stock, stock_code, company_name]
+    period: [period, time, time_period, reporting_period]
+    cutoff: [cutoff, as_of, end_date, timestamp, date]
+    refs: [evidence_refs, references, reference, source_ids, data_id, data_ids]
+  # Missing cutoff/company is an explicit exclusion; adjust aliases after audit.
+  strict_temporal: true
+  max_passage_chars: 2400
+  passage_overlap_chars: 200
+retrieval:
+  top_k: 4
+  mode: auto  # Local sentence-transformers + FAISS if available, otherwise TF-IDF.
+  embedding_path: null  # Relative to MODEL_ROOT; never fetched automatically.
+  device: cuda  # Dense embedding inference; lexical TF-IDF remains CPU preprocessing/search.
+detectors:
+  hhem_path: null
+  hhem_foundation_path: null  # Local Flan-T5 config/tokenizer required by HHEM custom code.
+  device: cuda
+  hhem_threshold: 0.5
+  # Official HHEM's predict() uses local custom Python. Review it before enabling.
+  trust_local_code: false
+experiments:
+  smoke_examples: 10
+  verified_table_answers: false
+  verified_table_findings: false
+  news_yes_no_guidance: false
+evaluation:
+  bootstrap_samples: 2000
+  numeric_relative_tolerance: 0.01

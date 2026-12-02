@@ -9,7 +9,7 @@
 #SBATCH --output=artifacts/logs/%x-%j.out
 #SBATCH --error=artifacts/logs/%x-%j.err
 
-# Frozen baseline experiments. Each launch gets run_NNNN; resume is explicit.
+# Frozen model experiments. Each launch gets run_NNNN; resume is explicit.
 # bash train.sh --limit 10
 # bash train.sh --resume run_0001
 # Before sbatch submission, create artifacts/logs for scheduler bootstrap logs.
@@ -22,7 +22,7 @@ Usage: bash train.sh [options]                    # Existing Slurm GPU allocatio
 
 New launches allocate artifacts/runs/run_0001, run_0002, etc., without overwrites.
 Each run saves config, model outputs, reports and numbered per-model attempt logs.
-Runs inspect -> prepare -> index -> Qwen/Phi/Llama baseline -> evaluate/report.
+Runs inspect -> prepare -> index -> Qwen/Phi/Llama generation -> evaluate/report.
 Uses existing local models/raw data; performs no installs or downloads.
 
 Options:
@@ -32,7 +32,10 @@ Options:
   --resume run_NNNN           Continue a named run with its SAVED settings
   --config PATH              Source YAML for NEW runs (default: config.yaml)
   --seed N                   Seed override for a new run
-  --max-new-tokens N          Output budget override for a new run
+  --max-new-tokens N|auto     Default per-call output cap or remaining context
+  --specialist-max-new-tokens N|auto  Override the C3 specialist output cap
+  --context-size N            GGUF context window override for a new run
+  --retrieval-mode MODE       auto, lexical, bm25, or dense retrieval for a new run
   --gpu-layers N             GGUF GPU layers; -1 offloads all (default: -1)
   --skip-prepare             Reuse already prepared, validated data
   --retry-errors             Retry failed records (enabled automatically on resume)
@@ -41,9 +44,15 @@ Options:
 
 Resume accepts --output, --skip-prepare and --retry-errors, but no model/config/
 generation overrides. Use a new run number for a changed experiment condition.
+Submit either class launcher with --array=0-2%1 for separate Qwen, Phi and
+Llama tasks. Each task resumes automatically after a checkpoint requeue.
 
 Optional environment:
   FINANCIAL_PROJECT         Exact checkout, useful for sbatch from elsewhere
+  FINANCIAL_SYSTEM          baseline (default), multiagent, or all; must match on resume
+  FINANCIAL_CONTEXT_SIZE    Default GGUF context size for a new run
+  FINANCIAL_MAX_NEW_TOKENS  Default output budget for a new run (N or auto)
+  FINANCIAL_RETRIEVAL_MODE  Default retrieval mode for a new run
   BASELINE_PYTHON            Experiment Python (default: python in active environment)
   CONDA_ENV                 Existing Conda environment to activate
   CUDA_MODULE               CUDA module (default: cuda/12.8.2; set empty to skip)
@@ -56,13 +65,17 @@ HELP
 die() { printf 'Error: %s\n' "$*" >&2; exit 2; }
 need_value() { [[ $# -ge 2 && -n ${2-} ]] || die "$1 requires a value"; }
 
+system="${FINANCIAL_SYSTEM:-baseline}"
 model=all
 limit=all
 output_root=artifacts/runs
 resume_id=""
 source_config=config.yaml
 seed_override=""
-token_override=""
+token_override="${FINANCIAL_MAX_NEW_TOKENS:-}"
+specialist_token_override=""
+context_override="${FINANCIAL_CONTEXT_SIZE:-}"
+retrieval_override="${FINANCIAL_RETRIEVAL_MODE:-}"
 gpu_layers=-1
 skip_prepare=0
 retry_errors=0
@@ -77,6 +90,9 @@ while [[ $# -gt 0 ]]; do
         --config) need_value "$@"; source_config=$2; condition_override=1; shift 2 ;;
         --seed) need_value "$@"; seed_override=$2; condition_override=1; shift 2 ;;
         --max-new-tokens) need_value "$@"; token_override=$2; condition_override=1; shift 2 ;;
+        --specialist-max-new-tokens) need_value "$@"; specialist_token_override=$2; condition_override=1; shift 2 ;;
+        --context-size) need_value "$@"; context_override=$2; condition_override=1; shift 2 ;;
+        --retrieval-mode) need_value "$@"; retrieval_override=$2; condition_override=1; shift 2 ;;
         --gpu-layers) need_value "$@"; gpu_layers=$2; condition_override=1; shift 2 ;;
         --skip-prepare) skip_prepare=1; shift ;;
         --retry-errors) retry_errors=1; shift ;;
@@ -86,10 +102,15 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 case "$model" in qwen|phi|llama|all) ;; *) die 'Invalid --model' ;; esac
+case "$system" in baseline|multiagent|all) ;; *) die 'Invalid FINANCIAL_SYSTEM; choose baseline, multiagent, or all' ;; esac
 [[ "$limit" == all || "$limit" =~ ^[1-9][0-9]*$ ]] || die '--limit must be positive or all'
 [[ "$gpu_layers" == -1 || "$gpu_layers" =~ ^[1-9][0-9]*$ ]] || die '--gpu-layers must be -1 or positive'
 [[ -z "$seed_override" || "$seed_override" =~ ^[0-9]+$ ]] || die '--seed must be nonnegative'
-[[ -z "$token_override" || "$token_override" =~ ^[1-9][0-9]*$ ]] || die '--max-new-tokens must be positive'
+[[ -z "$token_override" || "$token_override" == auto || "$token_override" =~ ^[1-9][0-9]*$ ]] || die '--max-new-tokens must be positive or auto'
+[[ -z "$specialist_token_override" || "$specialist_token_override" == auto || "$specialist_token_override" =~ ^[1-9][0-9]*$ ]] || die '--specialist-max-new-tokens must be positive or auto'
+[[ -z "$specialist_token_override" || "$system" != baseline ]] || die '--specialist-max-new-tokens requires multiagent or all'
+[[ -z "$context_override" || "$context_override" =~ ^[1-9][0-9]*$ ]] || die '--context-size must be positive'
+case "$retrieval_override" in ""|auto|lexical|bm25|dense) ;; *) die '--retrieval-mode must be auto, lexical, bm25 or dense' ;; esac
 if [[ -n "$resume_id" && "$condition_override" -eq 1 ]]; then
     die 'Resume restores saved settings. Use only --resume, --output, --skip-prepare and --retry-errors.'
 fi
@@ -112,6 +133,34 @@ command -v flock >/dev/null || die 'The flock utility is required for exclusive 
 bootstrap_python="$(command -v "${BASELINE_PYTHON:-python3}")" || die 'Python 3 is required to allocate run folders.'
 [[ "$output_root" = /* ]] || output_root="$project_dir/$output_root"
 [[ "$source_config" = /* ]] || source_config="$project_dir/$source_config"
+if [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]]; then
+    [[ "$model" == all && -z "$resume_id" && "$no_cache" -eq 0 ]] ||
+        die 'Array tasks select their own model and checkpoint; omit --model, --resume and --no-cache.'
+    case "$SLURM_ARRAY_TASK_ID" in
+        0) model=qwen ;;
+        1) model=phi ;;
+        2) model=llama ;;
+        *) die 'Array task IDs must be 0 (Qwen), 1 (Phi), or 2 (Llama)' ;;
+    esac
+    [[ "${SLURM_ARRAY_JOB_ID:-}" =~ ^[0-9]+$ && "${SLURM_JOB_END_TIME:-}" =~ ^[0-9]+$ ]] ||
+        die 'Slurm did not provide the array job ID and allocation end time.'
+    # Leave one native request timeout and cleanup time before the wall-time limit.
+    export FINANCIAL_STOP_AT=$(( SLURM_JOB_END_TIME - 35 * 60 ))
+    (( FINANCIAL_STOP_AT > $(date +%s) )) || die 'Less than 35 minutes remain in the allocation.'
+    output_root="$output_root/$system-array-$SLURM_ARRAY_JOB_ID/$model"
+    shopt -s nullglob
+    run_records=("$output_root"/run_*/run.json)
+    shopt -u nullglob
+    case "${#run_records[@]}" in
+        0) ;;
+        1) resume_id="$(basename -- "$(dirname -- "${run_records[0]}")")" ;;
+        *) die "More than one run in array task directory $output_root" ;;
+    esac
+    a40_server="$HOME/.local/src/llama.cpp-b9148/build-a40/bin/llama-server"
+    if [[ "${SLURM_JOB_PARTITION:-}" == spgpu && -z "${LLAMA_SERVER:-}" && -x "$a40_server" ]]; then
+        export LLAMA_SERVER="$a40_server"
+    fi
+fi
 if [[ -z "$resume_id" ]]; then [[ -f "$source_config" ]] || die "Missing config: $source_config"; fi
 allocated_threads="${SLURM_CPUS_PER_TASK:-4}"
 
@@ -126,18 +175,20 @@ PY
 exec {run_lock_fd}>"$run_dir/.run.lock"
 flock -n "$run_lock_fd" || die "Run already active: $run_dir"
 
-attempt_dir="$("$bootstrap_python" - "$run_dir" "$resume_id" "$model" "$limit" "$source_config" "$seed_override" "$token_override" "$gpu_layers" "$allocated_threads" "$no_cache" "$SLURM_JOB_ID" <<'PY'
+attempt_dir="$("$bootstrap_python" - "$run_dir" "$resume_id" "$model" "$limit" "$source_config" "$seed_override" "$token_override" "$specialist_token_override" "$context_override" "$retrieval_override" "$gpu_layers" "$allocated_threads" "$no_cache" "$SLURM_JOB_ID" "$system" <<'PY'
 import sys
 from pathlib import Path
 from utils import begin_run_attempt, file_hash
-run, resume, model, limit, source, seed, tokens, layers, threads, no_cache, job = sys.argv[1:]
+run, resume, model, limit, source, seed, tokens, specialist_tokens, context, retrieval, layers, threads, no_cache, job, system = sys.argv[1:]
 request = None if resume else {
     "model": model, "limit": limit, "source_config": source,
     "source_sha256": file_hash(Path(source)), "seed_override": seed,
-    "token_override": tokens, "gpu_layers": int(layers), "threads": int(threads),
+    "token_override": tokens, "context_override": context, "retrieval_override": retrieval,
+    "specialist_token_override": specialist_tokens,
+    "gpu_layers": int(layers), "threads": int(threads),
     "no_cache": no_cache == "1",
 }
-print(begin_run_attempt(Path(run), request, job))
+print(begin_run_attempt(Path(run), request, job, system=system))
 PY
 )"
 attempt_id="${attempt_dir##*/}"
@@ -153,9 +204,15 @@ finish_run_attempt(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]))
 PY
     then
         printf 'Failed to update run metadata; inspect %s\n' "$run_dir/run.json" >&2
-        if [[ "$rc" -eq 0 ]]; then rc=1; fi
+        if [[ "$rc" -eq 0 || "$rc" -eq 75 ]]; then rc=1; fi
     fi
     printf '\nRun: %s\nAttempt: %s\nExit status: %s\n' "$run_dir" "$attempt_id" "$rc" | tee -a "$status_log"
+    if [[ "$rc" -eq 75 && -n "${SLURM_ARRAY_TASK_ID:-}" ]]; then
+        flock -u "$run_lock_fd"
+        printf 'Requeueing array task %s with saved progress.\n' "$SLURM_JOB_ID" | tee -a "$status_log"
+        if scontrol requeue "$SLURM_JOB_ID"; then exit 0; fi
+        printf 'Slurm rejected requeue. The saved run can still be resumed.\n' >&2
+    fi
     exit "$rc"
 }
 trap finish EXIT
@@ -179,7 +236,8 @@ if [[ -n "$resume_id" ]]; then
     retry_errors=1
     if [[ "$dataset_saved" -eq 1 ]]; then skip_prepare=1; fi
 fi
-printf 'Run folder: %s\nAttempt logs: %s\nModels: %s\nSelected records: %s\n' "$run_dir" "$attempt_dir" "$model" "$limit" | tee -a "$status_log"
+printf 'Run folder: %s\nAttempt logs: %s\nSystem: %s\nModels: %s\nSelected records: %s\n' \
+    "$run_dir" "$attempt_dir" "$system" "$model" "$limit" | tee -a "$status_log"
 
 # Retain convenient links to default Slurm bootstrap logs when those files exist.
 "$bootstrap_python" - "$attempt_dir" <<'PY'
@@ -262,7 +320,16 @@ else:
     if request["seed_override"]:
         cfg["project"]["seed"] = int(request["seed_override"])
     if request["token_override"]:
-        cfg["generation"]["max_new_tokens"] = int(request["token_override"])
+        tokens = request["token_override"]
+        cfg["generation"]["max_new_tokens"] = "auto" if tokens == "auto" else int(tokens)
+    if specialist_tokens := request.get("specialist_token_override"):
+        cfg.setdefault("experiments", {})["specialist_max_new_tokens"] = (
+            "auto" if specialist_tokens == "auto" else int(specialist_tokens)
+        )
+    if request.get("context_override"):
+        cfg["models"]["gguf"]["n_ctx"] = int(request["context_override"])
+    if request.get("retrieval_override"):
+        cfg["retrieval"]["mode"] = request["retrieval_override"]
     for key, value in list(cfg["paths"].items()):
         p = Path(os.environ.get("MODEL_ROOT", value) if key == "models" else value).expanduser()
         cfg["paths"][key] = str(p.resolve())
@@ -391,7 +458,14 @@ any_failed=0
 for family in "${families[@]}"; do
     family_failed=0
     model_state "$family" running
-    if ! run_logged "$family" 01_generate env "FINANCIAL_BACKEND_LOG_DIR=$attempt_dir/$family" "$python_bin" main.py run --model "$family" --system baseline "${selection[@]}" "${common[@]}" "${run_options[@]}"; then
+    generation_rc=0
+    run_logged "$family" 01_generate env "FINANCIAL_BACKEND_LOG_DIR=$attempt_dir/$family" \
+        "$python_bin" main.py run --model "$family" --system "$system" "${selection[@]}" "${common[@]}" "${run_options[@]}" ||
+        generation_rc=$?
+    if [[ "$generation_rc" -eq 75 ]]; then
+        model_state "$family" interrupted
+        exit "$generation_rc"
+    elif [[ "$generation_rc" -ne 0 ]]; then
         family_failed=1
     fi
     if ! run_logged "$family" 02_evaluate "$python_bin" main.py evaluate --model "$family" "${common[@]}"; then
@@ -400,13 +474,14 @@ for family in "${families[@]}"; do
     if ! run_logged "$family" 03_report "$python_bin" main.py report --model "$family" "${common[@]}"; then
         family_failed=1
     fi
-    if ! run_logged "$family" 04_check "$bootstrap_python" - "$run_dir" "$family" "$attempt_id" <<'PY'
+    if ! run_logged "$family" 04_check "$bootstrap_python" - "$run_dir" "$family" "$attempt_id" "$system" <<'PY'
 import json
 import re
 import sys
 from pathlib import Path
 from utils import update_run_model
-run, family, attempt = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+run = Path(sys.argv[1])
+family, attempt, system = sys.argv[2:]
 log = run / "logs" / attempt / family / "01_generate.log"
 text = log.read_text()
 receipt = None
@@ -420,15 +495,22 @@ for match in reversed(list(re.finditer(r"(?m)^\{", text))):
         break
 if receipt is None:
     raise SystemExit("No final generation receipt; inspect this attempt's generation log.")
-entries = [r for r in receipt["runs"] if r["model"] == family]
+systems = {"baseline", "multiagent"} if system == "all" else {system}
+entries = [r for r in receipt["runs"] if r["model"] == family and r["system"] in systems]
 counts = {}
+system_counts = {}
 for entry in entries:
-    for status, count in entry.get("status_counts", {}).items():
+    states = entry.get("status_counts", {})
+    system_counts[entry["system"]] = states
+    for status, count in states.items():
         counts[status] = counts.get(status, 0) + count
-cohorts = [r["cohort_id"] for r in entries if r.get("cohort_id")]
-update_run_model(run, family, status_counts=counts, cohort_ids=cohorts)
-print(f"{family} baseline:", json.dumps(counts))
-if not counts.get("ok") or any(count for state, count in counts.items() if state not in {"ok", "excluded", "invalid"}):
+cohorts = list(dict.fromkeys(r["cohort_id"] for r in entries if r.get("cohort_id")))
+update_run_model(run, family, status_counts=counts, cohort_ids=cohorts, system_counts=system_counts)
+print(f"{family} {system}:", json.dumps(system_counts))
+if set(system_counts) != systems or any(
+    not states.get("ok") or any(count for state, count in states.items() if state not in {"ok", "excluded", "invalid"})
+    for states in system_counts.values()
+):
     raise SystemExit("No completed answers or eligible examples failed; reports and logs remain saved.")
 PY
     then
@@ -446,5 +528,8 @@ if [[ "$model" == all ]]; then
     if ! run_logged shared 06_evaluate_all "$python_bin" main.py evaluate --model all "${common[@]}"; then any_failed=1; fi
     if ! run_logged shared 07_report_all "$python_bin" main.py report --model all "${common[@]}"; then any_failed=1; fi
 fi
-printf '\nSaved outputs: %s\nRun status: %s/run.json\nNotebook: %s/baseline_summary.ipynb\n' "$run_dir" "$run_dir" "$project_dir" | tee -a "$status_log"
+printf '\nSaved outputs: %s\nRun status: %s/run.json\n' "$run_dir" "$run_dir" | tee -a "$status_log"
+if [[ "$system" == baseline ]]; then
+    printf 'Notebook: %s/baseline_summary.ipynb\n' "$project_dir" | tee -a "$status_log"
+fi
 if [[ "$any_failed" -ne 0 ]]; then exit 1; fi

@@ -86,7 +86,7 @@ parent/
     ├── detectors.py
     ├── evaluation.py
     ├── utils.py
-    ├── config.yaml
+    ├── config.example.yaml            # Copy to config.yaml before running
     ├── requirements.txt
     ├── README.md
     ├── baseline_summary.ipynb         # Walkthrough and saved baseline results
@@ -235,22 +235,13 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+cp -n config.example.yaml config.yaml
 ```
 
-The existing native executable was found at
-`~/.local/src/llama.cpp-b9148/build/bin/llama-server`. Its local build
-metadata identifies CUDA 12.8.2 and architecture 70, matching the V100 allocation
-reported by the user. The updated `models.gguf.backend: auto` prefers this native
-executable, using standard-library local HTTP calls, without requiring
-llama-cpp-python. `LLAMA_SERVER` can override the executable. Full model loading
-has not been tested by the implementation author.
-
-This resolves the first 595 launch's missing-binding preflight failure in the
-existing `finalProject` environment, which reported Python 3.15.2. No downgrade or
-package installation was performed. To use the existing native runtime, proceed
-to `train.sh`; it loads the build's CUDA module by default. The following binding
-installation instructions are an **optional alternative**, not a prerequisite
-for native execution.
+Set `LLAMA_SERVER` to the absolute path to your CUDA-enabled `llama-server`,
+or put that path in `models.gguf.server_path` in your local `config.yaml`.
+The example config selects the native server backend. The launcher loads its
+default CUDA module through `train.sh`; set `CUDA_MODULE` to match your build.
 
 For the optional Python-binding backend, explicitly select
 `models.gguf.backend: python`. CPU build:
@@ -554,17 +545,24 @@ character windows, initially 2,400 characters with 200 overlap. They are not
 silently truncated to a single passage. The structured payload remains available
 for recognizable deterministic scalar calculations.
 
-`top_k=4` is the study's initial evidence-budget choice, not an empirically
-optimized value. Change it in YAML only as a declared new condition. Company and
-temporal filters are applied **before ranking**. Exact normalized company strings
-must agree; company-name/ticker mapping is not inferred from world knowledge.
-No eligible matches or all-zero lexical scores produce an empty evidence list,
-which is recorded as `context_status: empty`, rather than future or unrelated data.
+The shared retriever uses the public task and question to select news, stock
+records, financial tables, or a combination. Company names and ticker aliases
+come from the corpus. The question's availability cutoff and any explicit
+date range constrain the candidates before ranking. A request for a daily
+stock metric targets the requested trading date and indicator. Financial
+queries favor the requested metrics and reporting periods, while news
+articles within a date range are ranked by their content.
+
+The default evidence budget is four passages. Ranking covers the requested
+source types, companies, and periods within that budget and selects at most one
+passage per source record. Queries with no eligible matches produce an empty
+evidence list. Dataset reference IDs are reserved for evaluation.
 
 Without a local embedding checkpoint, TF-IDF cosine ranking is used. Matrix files
 and per-query evidence/score results are saved under `cache/retrieval`. A local
-sentence-transformers checkpoint can use normalized embeddings and FAISS inner
-product search. Configure `retrieval.embedding_path` relative to `MODEL_ROOT`.
+sentence-transformers checkpoint can use normalized embeddings and inner-product
+scoring on the routed candidates. Configure `retrieval.embedding_path` relative to
+`MODEL_ROOT`.
 `mode: auto` selects lexical when no embedding is present; an incompatible present
 checkpoint or missing required dense package produces an error, not a hidden
 checkpoint download. `mode: lexical` explicitly requests TF-IDF.
@@ -610,11 +608,19 @@ implemented as extra CLI systems. Do not claim their results.
 
 ## 13. Evaluation metrics and human review
 
-Scoring is in `evaluation.py`; financial parsing is in `utils.py`. Metrics are
-reported with explicit denominators and unavailable values.
+The primary metric is assertion accuracy. Each eligible question with a gold
+answer contributes one point for a confirmed final-answer match. The grader reads
+the JSON `answer` field from the final response. For text responses it tries the
+last `FINAL_ANSWER:` line, then the last complete LaTeX box, then the last
+`####` marker outside reasoning. Financial scalar comparisons retain units,
+and Math-Verify checks supported arithmetic expressions. Derivations, specialist
+reports and retrieved evidence contribute zero points to this accuracy.
 
 | Metric | Definition and interpretation | Limits |
 |---|---|---|
+| Assertion accuracy | `correct_n / assertion_eligible_n`; failed, truncated and unstarted eligible questions stay in the denominator | The grader confirms only supported comparisons |
+| Complete-answer accuracy | Uses the same eligible questions and also checks complete final answers saved before a response hit its token limit | An open JSON object, unfinished reasoning or unterminated bare answer line remains ungraded |
+| Answer coverage | Fraction of eligible questions where final generation ran successfully and the model took the answer path | A response can take the answer path and still be ungraded |
 | Exact match | Normalized text equality; equivalent scalar scales with the same dimension also match | Does not recognize arbitrary semantic paraphrases |
 | Absolute error | `abs(prediction - gold)` after compatible scalar/unit parsing | Reported by unit; never pooled across currencies, shares and percentages |
 | Relative error | `absolute_error / abs(gold)` | Unavailable when gold is zero |
@@ -626,7 +632,7 @@ reported with explicit denominators and unavailable values.
 | Latency | Mean, median, p95 observed time per completed example | Includes processing and cache effects; first generation can include model loading |
 | Tokens / LLM calls | Sum across all stages per example; logical and physical calls kept separately | Backend tokenizers differ; errors can leave token counts unknown |
 | Retrieval frequency | Fraction of completed examples with ≥1 retrieval call | Includes common initial retrieval, therefore normally 1 for all systems |
-| Accuracy delta | Mean paired `EM_treatment - EM_C1` | Only compatible cohort/model/ID pairs |
+| Assertion accuracy delta | Mean paired difference in confirmed correctness | Uses the same eligible question IDs within each compatible cohort and model |
 | Hallucination reduction | Negative paired change in automatic unsupported indicators | Uses only pairs with both HHEM measurements |
 | Computational overhead | Observed latency ratio to C1 on shared successful IDs; token/call totals also provided | Caches/hardware can dominate the wall-time ratio |
 
@@ -634,9 +640,10 @@ Examples: `$1 million` and `$1,000,000` normalize to the same USD scalar. `5%`
 normalizes to 0.05 **with a percent dimension**, while bare `0.05` remains a
 dimensionless number; they are not automatically judged equivalent. Percentage
 points have their own dimension. Lists, ranges, scientific notation and numeric
-claims embedded in prose are not extracted into guessed scalar comparisons.
-Qualitative responses get strict EM plus a review export, not an invented semantic
-accuracy score.
+claims embedded in prose are not extracted into scalar comparisons. The assertion
+grader also recognizes a short company name when the reference restates the
+question and an exact scalar stock price with an implied currency. Unsupported
+qualitative comparisons remain ungraded.
 
 `numeric_gold_n` counts attempted examples with scalar numeric references, and
 `numeric_parsed_compatible_n` counts successful comparable parses. Numeric
@@ -646,6 +653,11 @@ unavailable when there is no valid compatible number to compare.
 
 `exact_match_over_attempted` includes failed eligible attempts as zero. Excluded,
 invalid and entirely unavailable configurations are counted separately.
+Assertion grades record `correct`, `scoring_success`, `scoring_mode`, and
+`scoring_error`. A truncated or ungradable output has `correct: null`. An
+explicit abstention on an eligible question receives zero and is tagged
+`abstained`. Install the Math-Verify dependency from `requirements.txt` before
+scoring arithmetic expressions.
 Automatic support and human rates only use their measured/labeled denominators.
 Consult `selected_n`, `attempted_n`, `completed_n`, `failed_n`, `unavailable_n`,
 `hhem_scored_n` and `human_reviewed_n` together. Failures must accompany reported
@@ -791,14 +803,15 @@ Generated summaries:
 
 | File under `artifacts/results/summaries/` | Contents |
 |---|---|
-| `evaluation-<model>.csv` | Per-example predictions, status, EM, numeric metrics, support scores, timing and labels |
+| `evaluation-<model>.csv` | Per-example predictions, assertion grades, exact match, numeric and support metrics, timing and labels |
+| `evaluation-<model>.jsonl` | Per-example assertion grades, parser and scorer outcomes, and gold references |
 | `human-review-<model>.csv` | Review template; blank human labels, evidence and references for reviewers only |
 | `summary-<model>.csv` / `.json` | Per-cohort/model/system metrics and explicit counts |
 | `paired-<model>.csv` | Accuracy/support deltas, bootstrap intervals, discordant counts and McNemar p-values |
 | `breakdown-<model>.csv` | Task accuracy and numerical errors grouped by compatible unit |
 
-Plots are `artifacts/plots/comparison-<model>-<cohort>.png`. They show measured EM
-and observed latency only after evaluation/reporting. Missing metrics are blank
+Plots are `artifacts/plots/comparison-<model>-<cohort>.png`. They show measured
+assertion accuracy and observed latency after evaluation and reporting. Missing metrics are blank
 in CSV or null in JSON. For a failure, find its example ID in the system JSONL,
 inspect `status`, `error`, prompts, evidence dates and all stage outputs, then
 compare the same ID in baseline and the treatment **within the same cohort**.
@@ -1245,7 +1258,7 @@ regression tests pass in the consolidated test suite. They use synthetic files
 and do not inspect or alter an active benchmark.
 
 
-## 24. Qwen thinking and the class Slurm launcher
+## 24. Qwen thinking and the class Slurm launchers
 
 The local Qwen3.5 configuration now sets:
 
@@ -1267,14 +1280,25 @@ rather than silently ignoring them. Use the native backend for this experiment.
 See the [Qwen model card](https://huggingface.co/Qwen/Qwen3.5-4B#instruct-or-non-thinking-mode)
 and [llama.cpp server documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
 
-`baseline.slurm` requests account `cse595f26_class`, QOS `class`, partition `gpu`,
-one V100, eight CPUs, 32 GB RAM, and up to 24 hours. It uses the existing
-`~/.conda/envs/finalProject/bin/python` and loads `cuda/12.8.2` through
+Both `baseline.slurm` (C1) and `multiagent.slurm` (C3) request QOS `class`,
+one A40 on `spgpu`, eight CPUs and 32 GB RAM. The baseline requests eight
+hours on `eecs542f26s001_class`. C3 requests four hours on
+`cse595f26_class`. They use the existing
+`~/.conda/envs/finalProject/bin/python` and load `cuda/12.8.2` through
 `train.sh`. Override `BASELINE_PYTHON` or Slurm resource flags at submission if
-needed. This script runs baseline only, sequentially for Qwen, Phi, and Llama,
-using all selected questions by default. No installations or downloads occur.
+needed. Submit from the checkout root so relative log paths resolve there.
+Each launcher processes Qwen, Phi, and Llama sequentially over the full
+dataset with lexical retrieval and a 32,768-token context. Each generation can
+use the space left after tokenizing its prompt. Both launchers generate
+per-model and aggregate reports.
 
-To submit a NEW numbered run yourself:
+### Run baseline and multi-agent
+
+The existing CUDA llama-server was used for the V100 benchmark. Its build
+includes Volta kernels and PTX, which NVIDIA documents as forward-compatible
+with Ampere. A40 inference with this build still needs runtime validation.
+[Great Lakes partitions](https://documentation.its.umich.edu/arc-hpc/greatlakes/policies)
+and [NVIDIA Ampere compatibility guide](https://docs.nvidia.com/cuda/ampere-compatibility-guide/index.html).
 
 ```bash
 cd ~/595finalProject
@@ -1282,26 +1306,67 @@ mkdir -p artifacts/logs
 sbatch baseline.slurm
 ```
 
+After the baseline run finishes, submit C3:
+
+```bash
+sbatch multiagent.slurm
+```
+
+For a V100 allocation, add `--partition=gpu --gres=gpu:v100:1` before the script
+name. Install Math-Verify in the launcher Python environment to score symbolic
+arithmetic.
+
+To run one model per Slurm task, submit the same launchers as arrays:
+
+```bash
+sbatch --array=0-2%1 baseline.slurm
+# After baseline completes:
+sbatch --array=0-2%1 multiagent.slurm
+```
+
+Task IDs 0, 1 and 2 run Qwen, Phi and Llama respectively. The `%1` allows one
+active task per array. On `spgpu`, the array uses the existing 592 A40
+`llama-server` if present. Each task saves its run under
+`artifacts/runs/<system>-array-<job-id>/<model>/`. Generation checks its
+deadline before each question and model call. If the task reaches the
+checkpoint deadline after making progress, Slurm requeues that task and the
+launcher resumes its saved run. Tasks that finish their questions go on to
+evaluate and report in their own run directory.
+
+For a C3 token-budget pilot, use the smallest native context window among the
+installed checkpoints. Qwen3.5-4B supports 262,144 tokens, and Phi-4-mini-reasoning
+and Llama 3.2 3B Instruct each support 131,072. The shared context includes the
+prompt and generated tokens for each call. This pilot holds the aggregator at
+8,192 output tokens while varying the output allowance for each of the three
+independent specialists.
+
+```bash
+sbatch --array=0-2%1 multiagent.slurm --limit 10 --context-size 131072 \
+  --max-new-tokens 8192 --specialist-max-new-tokens 8192
+# After the first array finishes, run the same seeded selection at 4K per specialist.
+sbatch --array=0-2%1 multiagent.slurm --limit 10 --context-size 131072 \
+  --max-new-tokens 8192 --specialist-max-new-tokens 4096
+```
+
+The selected records can include exclusions. Compare assertion accuracy on the
+same question IDs, tokens generated, finish reasons, and latency by model. When
+omitted, `--specialist-max-new-tokens` inherits `--max-new-tokens`.
+
 For a short Qwen validation first:
 
 ```bash
 sbatch baseline.slurm --model qwen --limit 10
+sbatch multiagent.slurm --model qwen --limit 10
 ```
 
-Scheduler stdout/stderr go to `artifacts/logs/595-baseline-JOBID.out` and `.err`.
-When the job starts, `train.sh` reserves the next `artifacts/runs/run_NNNN` and
-routes all model outputs and attempt logs there. No old run is resumed by default.
-Resume only a run created under the current source/settings, using
-`sbatch baseline.slurm --resume run_NNNN`. The earlier thinking-enabled run_0002
-has a different source/config fingerprint and remains a separate experiment.
+Scheduler logs appear under `artifacts/logs/` with the job name and ID. Each job
+reserves its own `artifacts/runs/run_NNNN`, with metrics in `results/summaries/`.
+Use the same launcher to resume a run under the current source and settings,
+for example `sbatch multiagent.slurm --resume run_NNNN` after a time limit.
 
 Inspect output token counts, finish reasons, and `parsed_answer.parse_status`
-after the short run. Qwen thinking is enabled; the output budget remains 1,024
-tokens. The earlier observed unfinished-reasoning truncation can therefore recur;
-this change does not promise faster or complete responses.
-Phi-4-mini-reasoning has no Qwen template override here, so its output budget and
-completion behavior need their own validation. No Slurm job was submitted when
-this launcher was written. PDF and YAML files remain local and ignored by Git.
+after the short run. Qwen keeps thinking enabled, and Phi uses its own chat
+template.
 
 
 The local config sets `models.device: cuda`, `models.require_gpu: true`,

@@ -52,16 +52,21 @@ def reserve_numbered_run(root: Path, resume: str | None = None) -> Path:
             number += 1
 
 
-def begin_run_attempt(run_dir: Path, request: dict | None, job_id: str) -> Path:
+def begin_run_attempt(run_dir: Path, request: dict | None, job_id: str, *, system: str = "baseline") -> Path:
     """Start a new attempt while the caller holds the run's exclusive lock.
 
     Resume restores the saved request. Prior outputs/configs are never removed.
     A previously unclosed attempt is marked interrupted when its lock is free.
     """
+    if system not in {"baseline", "multiagent", "all"}:
+        raise ValueError(f"Unsupported experiment system: {system}")
     path = run_dir / "run.json"
     now = datetime.now(timezone.utc).isoformat()
     if request is None:
         metadata = json.loads(path.read_text())
+        saved_system = metadata.get("system", "baseline")
+        if saved_system != system:
+            raise ValueError(f"Run {run_dir.name} uses {saved_system}; resume it with the matching launcher")
         if metadata["request"].get("no_cache"):
             raise ValueError("Uncached timing runs recompute answers; start a new numbered run instead of resuming")
         for previous in metadata.get("attempts", []):
@@ -71,7 +76,7 @@ def begin_run_attempt(run_dir: Path, request: dict | None, job_id: str) -> Path:
     else:
         if path.exists():
             raise ValueError("Refusing to replace existing run metadata")
-        metadata = {"schema_version": 1, "run_id": run_dir.name, "system": "baseline",
+        metadata = {"schema_version": 1, "run_id": run_dir.name, "system": system,
                     "created_utc": now, "request": request, "attempts": [], "models": {}}
     selection = metadata["request"].get("model", "all")
     if selection not in {"all", "qwen", "phi", "llama"}:
@@ -98,7 +103,7 @@ def begin_run_attempt(run_dir: Path, request: dict | None, job_id: str) -> Path:
 def finish_run_attempt(run_dir: Path, attempt_id: str, exit_code: int) -> None:
     path = run_dir / "run.json"
     metadata = json.loads(path.read_text())
-    state = "completed" if exit_code == 0 else "interrupted" if exit_code in {130, 143} else "failed"
+    state = "completed" if exit_code == 0 else "interrupted" if exit_code in {75, 130, 143} else "failed"
     now = datetime.now(timezone.utc).isoformat()
     attempt = next(a for a in metadata["attempts"] if a["attempt_id"] == attempt_id)
     attempt.update(status=state, exit_code=exit_code, finished_utc=now)
@@ -157,8 +162,14 @@ def load_config(path: str | Path = "config.yaml", seed: int | None = None,
             raise ValueError("models.require_gpu requires models.gguf.n_gpu_layers: -1 (all layers)")
         if not str(cfg["detectors"]["device"]).startswith("cuda"):
             raise ValueError("models.require_gpu requires detectors.device: cuda")
-    if cfg["retrieval"]["top_k"] < 1 or cfg["generation"]["max_new_tokens"] < 1:
-        raise ValueError("top_k and max_new_tokens must be positive")
+    if cfg["retrieval"]["top_k"] < 1:
+        raise ValueError("top_k must be positive")
+    max_new_tokens = cfg["generation"]["max_new_tokens"]
+    if max_new_tokens != "auto" and (type(max_new_tokens) is not int or max_new_tokens < 1):
+        raise ValueError("max_new_tokens must be a positive integer or auto")
+    specialist_tokens = cfg.get("experiments", {}).get("specialist_max_new_tokens")
+    if specialist_tokens not in (None, "auto") and (type(specialist_tokens) is not int or specialist_tokens < 1):
+        raise ValueError("specialist_max_new_tokens must be a positive integer or auto")
     if not 0 <= cfg["detectors"]["hhem_threshold"] <= 1:
         raise ValueError("hhem_threshold must be between 0 and 1")
     if cfg["evaluation"]["bootstrap_samples"] < 1:

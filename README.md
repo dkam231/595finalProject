@@ -1383,3 +1383,63 @@ is not required by this config and does not download an embedding checkpoint.
 The current baseline retains its lexical retrieval condition when no embedding
 is installed. GPU retrieval would be a separate implementation and experiment
 condition. No job has been submitted to validate these runtime settings.
+
+## 25. Learned prompt router (question → type, evidence sources, subtasks)
+
+`prompt_router.py` classifies a question from its text alone so retrieval can send only
+the evidence sources it needs. TF-IDF (word 1–2-grams, char 3–5-grams, digits mapped to 0,
+plus domain cue flags such as "P/E ratio with the stock price already given") feeds
+logistic-regression heads:
+
+| head | kind | labels (from QA.json) |
+|---|---|---|
+| `type` | multiclass | FinancialTable, StockPrice, NewsSentiment, NewsEvent, Chart, MultiPriceTable |
+| `sources` | multilabel | News, FinancialTable, StockPrice, Chart (families of gold `answers[].source`) |
+| `subtasks` | multilabel | Extraction, Calculation, Trend, Comparison, … |
+
+Train (CPU only, about 5 minutes on 2 threads; needs scikit-learn):
+
+```bash
+mkdir -p artifacts/logs
+sbatch train_router.sh 
+bash train_router.sh
+bash train_router.sh --source-recall 0.98 --out artifacts/router_r98
+python prompt_router.py "What was the closing price of Apple on 2022-03-01?"
+```
+
+`train_router.sh` finds the project, picks `.venv/bin/python` (or `$ROUTER_PYTHON`), defaults
+`--qa` to `data/raw/QA.json` (else `ollama_pipeline/data/QA.json`), caps BLAS threads, and
+logs to `artifacts/logs/router-*.log`. Uncapped BLAS on a shared node starts about a hundred
+threads and runs many times slower, so call `scripts/train_router.py` directly only with
+`OMP_NUM_THREADS`/`OPENBLAS_NUM_THREADS` set.
+
+Outputs: `router.json` (portable weights; inference needs only the Python standard
+library), `router.joblib` (sklearn objects, version-bound), `oof_predictions.jsonl`,
+`metrics.json` and `MODEL_CARD.md`. Questions that share a gold evidence ID are one group,
+and every split is by group. Source thresholds are tuned for recall (`--source-recall`,
+default 0.99), because a missing source costs correctness and an extra one only costs
+context. If no source passes its threshold, or the type confidence is below
+`--type-min-confidence`, the router falls back to sending every source.
+
+Enable in `config.yaml` with `retrieval.learned_router` (see `config.example.yaml`), in one
+of two modes:
+
+| mode | what the router decides | use |
+|---|---|---|
+| `refine` (default) | Task rules stay. Only MultiPriceTable's technical+financial pair is narrowed to the sources the router also predicts (kept whole on disagreement); unknown tasks use the router. | Saving context on FinTMMBench, where the task field is reliable. |
+| `replace` | Sources for every question; the task field is ignored. | Simulating questions without task metadata. |
+
+`artifacts/router/` holds the current router (v2). v2 adds three cue flags: a quarter-end
+date (read from the raw text, before digits are mapped to 0), any other date, and a
+price-based ratio (P/E, P/B, P/S, dividend yield, market cap). 65% of MultiPriceTable
+questions carry a quarter-end date against 0.9% of StockPrice questions, so out-of-fold
+MultiPriceTable accuracy rises from 0.464 (v1) to 0.839 and overall type accuracy from
+0.882 to 0.925. v1 is kept in `artifacts/router_v1/` for the runs that used it.
+
+On out-of-fold predictions, `refine` narrows 47 of the 416 MultiPriceTable questions
+(40 correctly, 7 lose a needed source), taking them from 2.00 to 1.89 sources on average
+if the rule had sent both. `replace` sends 1.28 sources per question against 1.01 for the
+task rules. Use the `oof` file for runs on FinTMMBench questions: each question is then
+routed by a model that never saw its group. Chart predictions and fallbacks leave the
+existing rule-based routing in place. Each retrieval trace records
+`learned_router: {mode, sources}`. Tests: `python -m pytest -q tests/test_router.py`.

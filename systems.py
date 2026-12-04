@@ -261,7 +261,7 @@ class ResearchSystems:
         malformed = not isinstance(ids, list) or any(not isinstance(x, str) for x in ids)
         ids = ids if not malformed else []
         allowed = {d["id"] for d in output["evidence"]}
-        output.update(system=system, example_id=example["id"], task=example["task"],
+        output.update(system=system, example_id=example["id"], task=example.get("task"),
                       dataset_version=example["dataset_version"], inference_input=example,
                       llm_calls=len(generations),
                       physical_llm_calls=sum(not g.get("cache_hit", False) for g in generations),

@@ -21,7 +21,7 @@ systems=(baseline multiagent)
 system="${systems[${SLURM_ARRAY_TASK_ID:?Submit as an array}]}"
 output="$pilot_root/${LLAMA_PILOT_MODEL:+$pilot_model/}$system"
 source="$(realpath artifacts/runs/focused-pilot-ph29Rt/run_0001)"
-py="$HOME/.conda/envs/finalProject/bin/python"
+py="${BASELINE_PYTHON:-$HOME/.conda/envs/finalProject/bin/python}"
 module load cuda/12.8.2
 mkdir -p "$output/logs"
 export FINANCIAL_BACKEND_LOG_DIR="$output/logs"

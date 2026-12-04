@@ -103,6 +103,8 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
                     else:
                         started = time.perf_counter()
                         public = inference_input(ex)
+                        if cfg["experiments"].get("hide_task", False):
+                            public.pop("task", None)
                         try:
                             retrieval_trace = {}
                             documents = retriever.search(public["question"], public, trace=retrieval_trace)

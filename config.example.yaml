@@ -59,6 +59,7 @@ detectors:
   trust_local_code: false
 experiments:
   smoke_examples: 10
+  hide_task: false
   verified_table_answers: false
   verified_table_findings: false
   news_yes_no_guidance: false

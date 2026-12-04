@@ -1136,3 +1136,43 @@ def test_following_quarters_extend_cutoff_and_pack_later_rows(cfg):
     assert len(trace["required_inputs"]) == 4 and all(x["status"] == "packed" for x in trace["required_inputs"])
     cfg["retrieval"]["extend_following_cutoff"] = False
     assert {doc["id"] for doc in retriever.search(query, example)} == {"q1"}
+
+
+def test_hide_task_keeps_label_out_of_routing_and_prompts(cfg, monkeypatch):
+    """experiments.hide_task: no task in retrieval or prompts; results still carry the true task."""
+    import main
+    from evaluation import evaluate
+    from retrieval import Retriever
+    raw = Path(cfg["paths"]["data"]) / "raw"
+    for name, kind in SOURCE_FILES.items():
+        rows = ([{"uuid": "q1", "question": "What is ACME's close on 2023-06-30?",
+                  "answers": [{"answer": "110", "source": ["StockPrice-1"]}],
+                  "type": "StockPrice", "subtask": ["Extraction"]}] if kind == "qa" else
+                [{"company": "ACME", "date": "2023-06-30", "close": 110, "content": "ACME close stock price is 110"}])
+        write_json(raw / name, rows)
+    assert prepare_dataset(cfg)["eligible"] == 1
+    (Path(cfg["paths"]["models"]) / "qwen.gguf").write_bytes(b"GGUF")
+    prompts, searched = [], []
+
+    class RecordingLLM(FakeLLM):
+        def generate(self, prompt, **kwargs):
+            prompts.append(prompt)
+            return super().generate(prompt, **kwargs)
+
+    original_search = Retriever.search
+
+    def recording_search(self, query, example, *args, **kwargs):
+        searched.append(dict(example))
+        return original_search(self, query, example, *args, **kwargs)
+
+    monkeypatch.setattr("models.LocalLLM", RecordingLLM)
+    monkeypatch.setattr("models.hardware", lambda: {"cuda_available": False})
+    monkeypatch.setattr(Retriever, "search", recording_search)
+    cfg["experiments"]["hide_task"] = True
+    args = SimpleNamespace(model="qwen", system="baseline", command="run", limit=1,
+                           no_cache=False, retry_errors=False)
+    main.run_experiments(cfg, args)
+    assert searched and all("task" not in example for example in searched)
+    assert prompts and all('"task"' not in prompt and "StockPrice" not in prompt for prompt in prompts)
+    rows = evaluate(cfg, "qwen")
+    assert [r["task"] for r in rows] == ["StockPrice"] and rows[0]["status"] == "ok"

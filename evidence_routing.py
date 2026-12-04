@@ -32,7 +32,8 @@ _PERIOD_PHRASE = re.compile(
 _DATE_WITH_PHRASES = re.compile(rf"{_PERIOD_PHRASE.pattern}|{_DATE.pattern}", re.I)
 _MULTIPLE_QUARTERS = re.compile(r"\b(?:(?:which|how many|each|every|all|per) (?:fiscal )?quarters?|"
                                 r"quarter[- ]by[- ]quarter)\b", re.I)
-ROUTING_FLAGS = ("derived_metrics", "expanded_metric_matching", "quarter_coverage", "period_phrases",
+ROUTER_MODES = ("replace", "refine")
+ROUTING_FLAGS = ("derived_metrics","expanded_metric_matching", "quarter_coverage", "period_phrases",
                  "extend_following_cutoff")
 _PRICE_LOOKUP = re.compile(
     rf"what (?:was|were|is|are) the (?:(?:opening|closing|high|low|highest|lowest) )"
@@ -302,8 +303,14 @@ def route_evidence(query: str, example: dict, patterns: dict[str, dict[str, re.P
     technical = bool(metrics["technical"] or re.search(r"\b(?:stock|share) prices?\b", query, re.I))
     financial = bool(metrics["financial"])
     news = bool(re.search(r"\b(?:news|articles?|sentiment|press release)\b", query, re.I))
+    learned = tuple(options.get("router_sources") or ())
+    mode = options.get("router_mode", "refine")
+    if mode not in ROUTER_MODES:
+        raise ValueError(f"learned_router.mode must be one of {ROUTER_MODES}, not {mode!r}")
     if source_type:
         sources = (source_type,)
+    elif learned and mode == "replace":
+        sources = learned
     elif focused and task == "stockprice" and financial:
         sources = ("technical", "financial") if technical else ("financial",)
     elif task in _TASK_SOURCES:
@@ -311,6 +318,10 @@ def route_evidence(query: str, example: dict, patterns: dict[str, dict[str, re.P
     elif task == "multipricetable":
         sources = (("technical", "financial") if technical == financial
                    else ("technical",) if technical else ("financial",))
+        if learned and mode == "refine":
+            sources = tuple(name for name in sources if name in learned) or sources
+    elif learned and mode == "refine":
+        sources = learned
     else:
         sources = tuple(name for name, present in (("sentiment", news), ("technical", technical),
                                                    ("financial", financial)) if present)

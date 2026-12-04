@@ -10,8 +10,8 @@ from math import log1p
 from pathlib import Path
 
 from data import date_end, field, key_name
-from evidence_routing import ROUTING_FLAGS, EvidenceRoute, document_metrics, metric_pattern, ranking_query, route_evidence
-from utils import financial_number, read_jsonl, stable_hash, write_json
+from evidence_routing import ROUTER_MODES, ROUTING_FLAGS, EvidenceRoute, document_metrics, metric_pattern, ranking_query, route_evidence
+from utils import ROOT, financial_number, read_jsonl, stable_hash, write_json
 
 
 ROUTING_VERSION = "source-date-metric-v1"
@@ -168,6 +168,8 @@ class Retriever:
         self._aliases: dict[str, str] = {}
         self._company_pattern: re.Pattern | None = None
         self._metric_patterns: dict[str, dict] = defaultdict(dict)
+        self._router = None
+        self._router_identity: str | None = None
 
     @property
     def financial_as_of(self) -> bool:
@@ -176,6 +178,23 @@ class Retriever:
     @property
     def keep_partial_sources(self) -> bool:
         return self.mode == "bm25" and self.cfg["retrieval"].get("keep_partial_sources", True)
+
+    def _router_sources(self, query: str, example: dict) -> tuple[str, ...] | None:
+        spec = self.cfg["retrieval"].get("learned_router")
+        if not spec:
+            return None
+        if self._router_mode() not in ROUTER_MODES:
+            raise ValueError(f"retrieval.learned_router.mode must be one of {ROUTER_MODES}")
+        if self._router is None:
+            from prompt_router import PromptRouter
+            resolve = lambda p: p and (Path(p) if Path(p).is_absolute() else ROOT / p)  # noqa: E731
+            weights, oof = resolve(spec["weights"]), resolve(spec.get("oof"))
+            self._router = PromptRouter.load(weights, oof)
+            self._router_identity = stable_hash([weights.read_text(), oof.read_text() if oof else None])
+        return self._router.pipeline_sources(query, example.get("id"))
+
+    def _router_mode(self) -> str:
+        return (self.cfg["retrieval"].get("learned_router") or {}).get("mode", "refine")
 
     def _prepare_routing(self) -> None:
         aliases = defaultdict(set)
@@ -443,9 +462,18 @@ class Retriever:
         public = {name: example.get(name) for name in ("company", "companies", "task", "period", "cutoff")}
         version = BM25_ROUTING_VERSION if focused else ROUTING_VERSION
         options = {key: settings.get(key, True) for key in ROUTING_FLAGS} if focused else {}
-        key = stable_hash([self.identity, version, query, public, top_k, source_type,
-                           self.financial_as_of, self.keep_partial_sources, options] if focused else
-                          [self.identity, version, query, public, top_k, source_type])
+        router_sources = self._router_sources(query, example)
+        key_parts = ([self.identity, version, query, public, top_k, source_type,
+                      self.financial_as_of, self.keep_partial_sources, options] if focused else
+                     [self.identity, version, query, public, top_k, source_type])
+        if self.cfg["retrieval"].get("learned_router"):
+            mode = self._router_mode()
+            if trace is not None:
+                trace["learned_router"] = {"mode": mode, "sources": list(router_sources or ())}
+            if router_sources:
+                options = {**options, "router_sources": router_sources, "router_mode": mode}
+                key_parts.append(["learned_router", self._router_identity, mode, router_sources])
+        key = stable_hash(key_parts)
         cache = self.index_dir / (key + ".json")
         if cache.exists():
             saved = json.loads(cache.read_text())

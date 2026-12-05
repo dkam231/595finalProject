@@ -17,8 +17,8 @@ Run notes for the evaluation. They describe **what was run and how Config 2 beha
 Files: `outputs/results/{baseline,guard}/<model>/<cohort_id>.jsonl`. Commands (inside `ollama_pipeline`):
 
 ```
-python run_baseline.py && python run_guard.py
-python run_baseline.py --subset subsets/long_context.json && python run_guard.py --subset subsets/long_context.json
+python run_baseline.py && python run_guard_oracle.py
+python run_baseline.py --subset subsets/long_context.json && python run_guard_oracle.py --subset subsets/long_context.json
 ```
 
 ## 2. Run status

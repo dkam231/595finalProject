@@ -222,3 +222,28 @@ def guard_reprompt_input(question: str, contexts: list[dict], feedback: str,
                          f"{PROMPT_VERSION} before running Config 2")
     return _fit_and_build(lambda ctx: GUARD_REPROMPT_R1.format(
         context=ctx, question=question, feedback=feedback), contexts, num_ctx)
+
+
+# ---------------------------------------------------------------- Config 2 on the root pipeline
+#
+# run_guard.py retries answers of the root code's Config 1 (retrieved evidence, llama-server).
+# The retry keeps the root prompt exactly as the model saw it (evidence included), with the
+# same system prompt and generation settings, and appends the feedback.
+#
+# Version history
+# e1  root prompt + guard_feedback (previous answer, unsupported spans) + one instruction to
+#     answer again, ending with the root prompt's own closing line.
+
+EXTERNAL_REPROMPT_VERSION = "e1"
+EXTERNAL_RETRY_INSTRUCTION = (
+    "Answer again using only the evidence above. Fix or remove the unsupported parts of your "
+    "previous answer; do not repeat an unsupported claim in other words. If the evidence is "
+    "insufficient, say insufficient evidence.\nReturn the final JSON answer.")
+
+
+def external_reprompt(prompt: str, previous: dict, detection: dict) -> str:
+    """Retry prompt for the root pipeline. previous: the root code's generation dict
+    (`text`, `parsed_answer`); detection: the guard's detection of that generation."""
+    feedback = guard_feedback({"parsed_answer": previous.get("parsed_answer") or {},
+                               "raw_output": previous.get("text", "")}, detection)
+    return f"{prompt}\n\n{feedback}\n\n{EXTERNAL_RETRY_INSTRUCTION}"

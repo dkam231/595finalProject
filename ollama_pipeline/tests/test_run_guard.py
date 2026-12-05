@@ -1,0 +1,185 @@
+"""
+Offline test of run_guard.py (Config 2 on the root pipeline) with records in the root code's
+format, a fake generator and a fake detector. No model, GPU or LettuceDetect needed.
+
+    python tests/test_run_guard.py
+
+Cases: supported answer (no retry); unsupported answer fixed by a retry; unsupported answer
+never fixed (keeps attempt 1); excluded, verified_table and truncated records (skipped); a
+retry over the context budget (stops); a failed retry (error record, redone on the next run).
+Also checks resuming, the settings guard, the chat-template check, the retry prompt, cost
+accounting and --dry-run.
+"""
+import argparse
+import json
+import re
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import run_guard                                          # noqa: E402
+from answer_format import parse_answer                    # noqa: E402
+from normalize import normalize                           # noqa: E402
+from prompts import EXTERNAL_RETRY_INSTRUCTION            # noqa: E402
+
+TEMPLATE = {"enable_thinking": False}
+SYSTEM_PROMPT = "You answer financial benchmark questions using only supplied evidence."
+SETTINGS = {"max_new_tokens": 1024, "temperature": 0.0, "seed": 542, "chat_template_kwargs": TEMPLATE}
+NUM = re.compile(r"-?\d[\d,.]*\d|\d")
+
+
+def doc(i, text):
+    return {"id": f"financial-{i}", "company": "ACME", "timestamp": "2022-06-30",
+            "source_type": "financial", "timestamp_basis": "period_end_proxy", "text": text}
+
+
+def generation(text, finish="stop", tokens=(100, 20)):
+    return {"prompt": None, "system_prompt": SYSTEM_PROMPT, "settings": SETTINGS, "text": text,
+            "parsed_answer": parse_answer(text), "input_tokens": tokens[0], "output_tokens": tokens[1],
+            "finish_reason": finish, "status": "ok", "latency_s": 1.0, "inference_latency_s": 0.9,
+            "cache_hit": False}
+
+
+def record(qid, question, answer, explanation, evidence, *, status="ok", source="model", finish="stop", raw=None):
+    text = raw if raw is not None else json.dumps({"answer": answer, "explanation": explanation,
+                                                   "evidence_ids": [evidence[0]["id"]] if evidence else []})
+    g = generation(text, finish)
+    g["prompt"] = (f"QUESTION METADATA\n{json.dumps({'id': qid, 'question': question})}\nEVIDENCE\n"
+                   + "\n\n".join(f"[{d['id']}] {d['text']}" for d in evidence) + "\nReturn the final JSON answer.")
+    r = {"cohort_id": "c0ffee", "model": "qwen", "system": "baseline", "example_id": qid, "task": "FinancialTable",
+         "dataset_version": "dv1", "inference_input": {"id": qid, "question": question}, "status": status,
+         "evidence": evidence, "answer_source": source, "llm_calls": 1, "physical_llm_calls": 1,
+         "input_tokens": 100, "output_tokens": 20, "generation_latency_s": 1.0, "inference_latency_s": 0.9,
+         "observed_latency_s": 1.5, "cache_hits": 0, "invalid_citations": [], "malformed_citations": False}
+    if status == "ok":
+        r.update(final=g, generations=[g] if source == "model" else [])
+    return r
+
+
+def fake_detect(passages, question, answer, min_confidence=0.5, normalize=False):
+    f = globals()["normalize"] if normalize else (lambda t: t)
+    source = f(" ".join(passages) + " " + question)
+    spans = [{"text": n, "confidence": 0.99} for n in (x.strip(".,") for x in NUM.findall(f(answer)))
+             if len(re.sub(r"\D", "", n)) >= 3 and n.lstrip("-") not in source]
+    return {"flagged": bool(spans), "spans": spans, "n_chunks": 1, "input_tokens": 50,
+            "over_limit": False, "latency_s": 0.01}
+
+
+class FakeGenerator:
+    """Answers by question id (found in the root prompt); records every call."""
+    def __init__(self, replies, template=TEMPLATE):
+        self.replies, self.calls, self.template_kwargs = replies, [], dict(template)
+
+    def identity(self):
+        return {"kind": "fake", "family": "qwen", "checkpoint": "fake.gguf", "backend": "fake"}
+
+    def generate(self, prompt, system_prompt, settings):
+        self.calls.append((prompt, system_prompt, settings))
+        qid = re.search(r'"id": "([^"]+)"', prompt).group(1)
+        reply = self.replies[qid]
+        reply = reply.pop(0) if isinstance(reply, list) else reply
+        if isinstance(reply, Exception):
+            return {"status": "error", "error": f"{type(reply).__name__}: {reply}", "text": "",
+                    "parsed_answer": parse_answer(""), "input_tokens": None, "output_tokens": None}
+        g = generation(json.dumps({"answer": reply, "explanation": "From the evidence.", "evidence_ids": ["financial-1"]}),
+                       tokens=(150, 30))
+        g.update(prompt=prompt, system_prompt=system_prompt, settings=settings)
+        return g
+
+
+def args_for(tmp, **kw):
+    a = dict(baseline_root=str(tmp / "root"), config="x", models=None, out_dir=str(tmp / "out"),
+             max_retries=2, min_confidence=0.5, limit=None, dry_run=False)
+    a.update(kw)
+    return argparse.Namespace(**a)
+
+
+def run_tests():
+    tmp = Path(tempfile.mkdtemp())
+    ev = [doc(1, "Net income = 683000000 USD"), doc(2, "Net income = 734000000 USD")]
+    records = [
+        record("q_ok", "How did net income change?", "Increased", "From 683000000 to 734000000 USD.", ev),
+        record("q_fix", "How did net income change?", "51000000 USD", "Difference.", ev),
+        record("q_keep", "How did net income change?", "51000000 USD", "Difference.", ev),
+        record("q_excl", "Excluded question", None, None, ev, status="excluded"),
+        record("q_vt", "Computed by table code", "1.5", "", ev, source="verified_table"),
+        record("q_trunc", "Truncated", None, None, ev, finish="length", raw="<think>long reasoning without end"),
+        record("q_ctx", "Context limit", "999999 USD", "", ev),
+        record("q_err", "Failing retry", "888888 USD", "", ev),
+    ]
+    path = tmp / "root" / "baseline" / "qwen" / "c0ffee.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    replies = {"q_fix": "Increased from 683000000 to 734000000 USD", "q_keep": "51000000 USD",
+               "q_ctx": ValueError("Prompt plus output budget exceeds context; reduce passage length"),
+               "q_err": RuntimeError("server crashed")}
+    gen = FakeGenerator(replies)
+    stats = run_guard.process_file(path, args_for(tmp), gen, fake_detect, "fake-detector")
+    out_path = tmp / "out" / "guard" / "qwen" / "c0ffee.jsonl"
+    out = {r["example_id"]: r for r in run_guard.read_latest(out_path)}
+    g = {k: v["guard"] for k, v in out.items()}
+    checks = []
+    def check(name, cond):
+        checks.append((name, bool(cond)))
+
+    check("supported answer: no retry, attempt 1", g["q_ok"]["attempts"] == 1 and g["q_ok"]["stop_reason"] == "passed")
+    check("fixed by retry: final attempt 2", g["q_fix"]["final_attempt"] == 2 and g["q_fix"]["answer_changed"]
+          and out["q_fix"]["final"]["parsed_answer"]["answer"].startswith("Increased"))
+    check("never fixed: 3 attempts, keeps attempt 1", g["q_keep"]["attempts"] == 3 and g["q_keep"]["final_attempt"] == 1
+          and g["q_keep"]["stop_reason"] == "max_retries" and out["q_keep"]["final"]["role"] == "attempt_1")
+    check("excluded: skipped, status kept", g["q_excl"]["skipped"] == "baseline_status_excluded" and out["q_excl"]["status"] == "excluded")
+    check("verified_table: skipped", g["q_vt"]["skipped"] == "no_model_answer")
+    check("truncated: skipped", g["q_trunc"]["skipped"] == "truncated_attempt_1")
+    check("context limit: stops, keeps attempt 1", g["q_ctx"]["stop_reason"] == "context_limit" and g["q_ctx"]["final_attempt"] == 1)
+    check("failed retry: error record", out["q_err"]["status"] == "error" and "server crashed" in out["q_err"]["error"])
+    check("system is guard, cohort kept", all(r["system"] == "guard" and r["cohort_id"] == "c0ffee" for r in out.values()))
+    check("cost: llm_calls = 1 + retries", out["q_keep"]["llm_calls"] == 3 and out["q_fix"]["llm_calls"] == 2
+          and out["q_ok"]["llm_calls"] == 1)
+    check("cost: tokens add retries", out["q_keep"]["input_tokens"] == 100 + 2 * 150 and out["q_keep"]["output_tokens"] == 20 + 2 * 30)
+    check("cost: observed latency includes Config 1", out["q_ok"]["observed_latency_s"] >= 1.5)
+    prompt, system_prompt, settings = gen.calls[0]
+    root_prompt = records[1]["final"]["prompt"]
+    check("retry prompt = root prompt + feedback + instruction", prompt.startswith(root_prompt)
+          and "Your previous answer:" in prompt and '"51000000"' in prompt and prompt.endswith(EXTERNAL_RETRY_INSTRUCTION))
+    check("retry uses Config 1 system prompt and settings", system_prompt == SYSTEM_PROMPT and settings == SETTINGS)
+    check("attempt 1 is Config 1's generation", out["q_ok"]["generations"][0]["reused_from_baseline"]
+          and out["q_ok"]["generations"][0]["text"] == records[0]["final"]["text"])
+
+    # Resume: only the error question is redone (now succeeding).
+    gen2 = FakeGenerator({"q_err": "Increased from 683000000 to 734000000 USD"})
+    run_guard.process_file(path, args_for(tmp), gen2, fake_detect, "fake-detector")
+    out = {r["example_id"]: r for r in run_guard.read_latest(out_path)}
+    redone = {re.search(r'"id": "([^"]+)"', c[0]).group(1) for c in gen2.calls}
+    check("resume: only the failed question is redone", redone == {"q_err"} and out["q_err"]["status"] == "ok")
+
+    # Settings guard and template check.
+    try:
+        run_guard.process_file(path, args_for(tmp, max_retries=1), FakeGenerator({}), fake_detect, "fake-detector")
+        check("other settings refused", False)
+    except SystemExit:
+        check("other settings refused", True)
+    try:
+        run_guard.process_file(path, args_for(tmp, out_dir=str(tmp / "out2")),
+                               FakeGenerator({}, template={"enable_thinking": True}), fake_detect, "fake-detector")
+        check("chat template mismatch refused", False)
+    except SystemExit:
+        check("chat template mismatch refused", True)
+
+    # Dry run: detection only.
+    stats = run_guard.process_file(path, args_for(tmp, dry_run=True), None, fake_detect, "fake-detector")
+    check("dry run counts", stats["checked"] == 5 and stats["would retry"] == 4 and stats["skipped: truncated_attempt_1"] == 1)
+
+    width = max(len(n) for n, _ in checks)
+    for name, ok in checks:
+        print(f"{'OK ' if ok else 'BAD'} {name:{width}}")
+    bad = sum(not ok for _, ok in checks)
+    print(f"\n{len(checks) - bad}/{len(checks)} passed")
+    return bad == 0
+
+
+if __name__ == "__main__":
+    sys.exit(0 if run_tests() else 1)

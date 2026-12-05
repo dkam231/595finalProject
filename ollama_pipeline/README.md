@@ -8,7 +8,7 @@ three agent configurations:
 | Config | Description | Status |
 |---|---|---|
 | **1. Single agent** | One model answers the question from all its contexts. Baseline. | Implemented (`run_baseline.py`, prompt v5, shared output format); final runs pending |
-| **2. Single agent + guard** | Same as 1, plus **LettuceDetect**. If a hallucination is detected, the model is re-prompted (at most 2 times); a retry replaces the answer only if it passes detection. | Implemented (`run_guard.py`, re-prompt r1, normalization n1); runs after Config 1 |
+| **2. Single agent + guard** | Same as 1, plus **LettuceDetect**. If a hallucination is detected, the model is re-prompted (at most 2 times); a retry replaces the answer only if it passes detection. | Oracle version done (`run_guard_oracle.py`). Version on the root pipeline's Config 1 (`run_guard.py`, re-prompt e1) tested offline; waiting for the final Config 1 run (section 5.2) |
 | **3. Multi-agent** | Sentiment agent (News), technical agent (StockPrice), financial agent (FinancialTable), then an aggregator agent writes the final answer. | Logic exists in the root `systems.py`; to be ported here (section 2.4) |
 
 Evaluation: answer accuracy against the FinTMMBench gold answers, exact match and numerical error for
@@ -52,12 +52,16 @@ Open questions and findings that need team decisions are collected in [`DISCUSSI
     ├── normalize.py               # canonical numbers and dates before detection (Config 2)
     ├── make_subset.py             # creates the subsets (run once; refuses to overwrite)
     ├── run_baseline.py            # Config 1
-    ├── run_guard.py               # Config 2 (reuses Config 1 answers as attempt 1)
+    ├── run_guard_oracle.py        # Config 2 on our oracle Config 1 (Ollama, gold evidence)
+    ├── run_guard.py               # Config 2 on the root pipeline's Config 1 (section 5.2)
+    ├── team_llm.py                # the root code's LocalLLM (llama-server) for run_guard.py retries
     ├── tests/                     # checks (section 10)
     │   ├── check_ctx.py           #   num_ctx: Ollama truncation and GPU placement per model
     │   ├── check_truncation.py    #   which end of a too-long prompt Ollama drops
     │   ├── check_detector_fit.py  #   which questions fit LettuceDetect's 4K input
     │   ├── test_detector_cases.py #   LettuceDetect on 21 hand-written answers with known labels
+    │   ├── test_run_guard.py      #   run_guard.py offline: fake records, generator and detector
+    │   ├── check_alignment.py     #   does this machine regenerate the root Config 1 answers?
     │   └── test_lettucedetect.py  #   LettuceDetect sanity check (loads, uses the GPU)
     ├── analysis/
     │   └── analyze_baseline_detection.py  # LettuceDetect on saved Config 1 answers: flag rates
@@ -309,18 +313,18 @@ python run_baseline.py --subset subsets/all_text.json       # all 5,255 question
 Config 2 afterwards, on the same subsets (it reuses the Config 1 answers, see 5.1):
 
 ```powershell
-python run_guard.py
-python run_guard.py --subset subsets/long_context.json
-python run_guard.py --subset subsets/all_text.json
+python run_guard_oracle.py
+python run_guard_oracle.py --subset subsets/long_context.json
+python run_guard_oracle.py --subset subsets/all_text.json
 ```
 
 Both in one go (the second starts only if the first finished without error):
 
 ```cmd
-python run_baseline.py --subset subsets/all_text.json && python run_guard.py --subset subsets/all_text.json
+python run_baseline.py --subset subsets/all_text.json && python run_guard_oracle.py --subset subsets/all_text.json
 ```
 
-`run_guard.py` does not run Config 1 itself: questions without a Config 1 answer are skipped with a
+`run_guard_oracle.py` does not run Config 1 itself: questions without a Config 1 answer are skipped with a
 message. Config 2 settings (retries for refusals, threshold, re-prompt text) are still open
 (`DISCUSSION.md` item 3); Config 1 can be run before they are decided.
 
@@ -344,7 +348,7 @@ within one cohort.
 Time per question on the dev machine (8 GB GPU): a few seconds, more for long news articles.
 Models are run one after another (section 8.4).
 
-### 5.1 Config 2 (`run_guard.py`)
+### 5.1 Config 2 (`run_guard_oracle.py`)
 
 For each question:
 
@@ -380,6 +384,45 @@ Count these cases (`guard.answer_changed` with a refusal as final) against the g
   other settings.
 - LettuceDetect and the Ollama model share the GPU. The script prints `ollama ps` after loading each
   model: PROCESSOR should be `100% GPU` (watch Phi, the largest at `num_ctx` 20480).
+
+### 5.2 Config 2 on the root pipeline (`run_guard.py`)
+
+The final experiments use the root code's Config 1 (retrieved evidence, llama-server, run by a
+teammate). `run_guard.py` adds Config 2 on top of those results; it never reruns Config 1.
+
+1. **Attempt 1** is the root Config 1 answer, reused unchanged (its tokens and time included).
+2. **Skipped** (copied as system `guard` with `guard.skipped` set, so all configs keep the same
+   questions): status not `ok`; answers that did not come from the model (`answer_source`
+   `verified_table`); truncated answers (`finish_reason` `length` or unfinished reasoning).
+3. **Detect** as in 5.1 (normalization n1), against the evidence as the root prompt shows it
+   (`[id] company=... date=... type=...` header plus text).
+4. **Retry** if flagged: the root prompt exactly as stored in the record + the previous answer and the
+   unsupported spans + one instruction (`prompts.external_reprompt`, **e1**), with the stored system
+   prompt and settings, generated by the **root code's `LocalLLM`** (`team_llm.py`, llama-server). So a
+   retry differs from Config 1 only by the feedback. At most 2 retries; the final answer is the retry
+   that passed, otherwise attempt 1. A retry over the context budget stops the retries
+   (`stop_reason: context_limit`).
+5. **Output** in the root code's record format and layout, `system: "guard"`, same `cohort_id`:
+   `outputs/external/guard/<family>/<cohort_id>.jsonl` (move it next to the root results for
+   evaluation). Fields as in 5.1 (`generations[].detection`, `guard`), plus `guard.skipped`,
+   `guard.generator` and `guard_source`.
+
+```powershell
+python tests/test_run_guard.py                                    # offline test, no model needed
+python run_guard.py --baseline-root PATH/results --dry-run        # detection only: how many retries?
+python tests/check_alignment.py --baseline-root PATH/results --config PATH/run_config.yaml --n 10
+python run_guard.py --baseline-root PATH/results --config PATH/run_config.yaml
+```
+
+- `PATH/results` is the folder holding the root `baseline/<family>/<cohort>.jsonl`; `run_config.yaml` is
+  the config snapshot saved with that Config 1 run.
+- Needs llama-server and the **same GGUF files** as the Config 1 run (check with SHA256), and the root
+  `models.py` / `utils.py` (merged from `main`). `run_guard.py` refuses to run if the config's
+  chat-template options (e.g. Qwen thinking) differ from Config 1's.
+- Run `tests/check_alignment.py` first: with temperature 0 and a matching setup, most regenerated
+  Config 1 answers should be identical. Only then are retries comparable to Config 1.
+- The root `evaluation.py` and `grading.py` currently read only `baseline` and `multiagent`; they need
+  `guard` added to read these results.
 
 ---
 
@@ -727,7 +770,7 @@ relative to the current folder).
 - [x] Own context shortening, so Ollama never truncates and every question can be run
 - [x] Shared output record format (`records.py`), aligned with the root evaluation code
 - [x] LettuceDetect wrapper (`guard.py`) and detector tests
-- [x] Config 2: retry loop (`run_guard.py`): 2 retries, a retry is final only if it passes, attempt 1
+- [x] Config 2: retry loop (`run_guard_oracle.py`): 2 retries, a retry is final only if it passes, attempt 1
       reused from Config 1, numbers and dates normalized before detection
 - [x] Configs 1 and 2 tested on 20 mixed questions x 3 models (`DISCUSSION.md` item 3)
 - [ ] Team decisions in `DISCUSSION.md` Part 1: merge plan, freeze prompt v5, Config 2 choices

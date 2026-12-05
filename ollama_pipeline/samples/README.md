@@ -17,9 +17,9 @@ Made with prompt v5, re-prompt r1, normalization n1, `OPTIONS` as in `models.py`
 
 ```
 python run_baseline.py --per-type 2 --out-dir outputs/sample
-python run_guard.py --per-type 2 --out-dir outputs/sample
+python run_guard_oracle.py --per-type 2 --out-dir outputs/sample
 python run_baseline.py --subset subsets/long_context.json --limit 1 --out-dir outputs/sample
-python run_guard.py --subset subsets/long_context.json --limit 1 --out-dir outputs/sample
+python run_guard_oracle.py --subset subsets/long_context.json --limit 1 --out-dir outputs/sample
 ```
 
 The `cohort_id`s are the same as the final runs on these subsets will have (`--per-type` selects

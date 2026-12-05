@@ -54,7 +54,7 @@ All three configurations answer the same questions with the same three local mod
 
 ## Current status
 
-- **Config 1** (`run_baseline.py`) and **Config 2** (`run_guard.py`) are implemented and tested on 20 mixed questions x 3 models (no failures, no truncation, all answers valid JSON). Final runs are next.
+- **Config 1** (`run_baseline.py`) and **Config 2** (`run_guard_oracle.py`) are implemented and tested on 20 mixed questions x 3 models (no failures, no truncation, all answers valid JSON). Final runs are next.
 - All configs write one shared record format (`records.py`), with the field names and folder layout of the root `evaluation.py` (README section 7).
 - Prompt **v5** is the proposed final version (item 2).
 - Every question can be run: we shorten very long contexts ourselves so Ollama never truncates (README 8.2).
@@ -135,7 +135,7 @@ Llama is noisy at this size (it sometimes invents calculations); the v5 drop is 
 
 ### 3. Config 2: remaining choices
 
-Implemented (`run_guard.py`, README 5.1):
+Implemented (`run_guard_oracle.py`, README 5.1):
 
 - **Attempt 1 = Config 1's answer**, reused unchanged (same prompt, model, seed, settings), so any difference between Config 1 and 2 comes from the guard. Its tokens and time are copied from Config 1.
 - **Normalization before detection** (`normalize.py`): numbers and dates written in one form on both sides (`5,018,000,000` / `$683 million` / `June 30, 2022` → `5018000000` / `683000000` / `2022-06-30`), only in the detector's copies.
@@ -267,7 +267,7 @@ Each question gets only its own gold source records; there is no retrieval step.
 
 - A warm-up call loads each model before timing; each model is unloaded after its run; compare only runs on the same machine.
 - Config 2 cost = Config 1's attempt 1 + detection + retries (`observed_latency_s`); detection time is also stored separately.
-- LettuceDetect and the model share the GPU; `run_guard.py` prints `ollama ps` (should be `100% GPU`; Phi is the largest).
+- LettuceDetect and the model share the GPU; `run_guard_oracle.py` prints `ollama ps` (should be `100% GPU`; Phi is the largest).
 
 ### 13. Run plan and time estimates
 
@@ -279,4 +279,4 @@ Estimates from the pilots on the laptop GPU (8 GB):
 | 10 long-context | a few minutes | a few minutes |
 | All 5,255 | ~8–9 h | ~8 h more |
 
-Config 1 can start now (its settings do not depend on the open items). Config 2 runs after item 3 is decided. `python run_baseline.py --subset X && python run_guard.py --subset X` runs both in one go.
+Config 1 can start now (its settings do not depend on the open items). Config 2 runs after item 3 is decided. `python run_baseline.py --subset X && python run_guard_oracle.py --subset X` runs both in one go.

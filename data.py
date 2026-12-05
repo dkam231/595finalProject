@@ -16,6 +16,10 @@ SOURCE_FILES = {"QA.json": "qa", "data/FinancialTable.json": "financial",
                 "data/News.json": "sentiment", "data/StockPrice.json": "technical"}
 FORBIDDEN = {"answer", "answers", "groundtruth", "goldanswer", "reasoning", "cot",
              "chainofthought", "referenceanswer", "solution", "explanation", "response"}
+_FOLLOWING_PERIODS = re.compile(
+    r"\b(?:(?:following|subsequent|remaining|rest of the) (?:fiscal )?quarters|"
+    r"(?:rest|remainder) of (?:the|that|this) (?:fiscal )?year)\b", re.I,
+)
 
 
 def key_name(value: Any) -> str:
@@ -73,8 +77,17 @@ def date_end(value: Any) -> str | None:
     return None
 
 
-def question_cutoff(question: str) -> str | None:
+def following_year_cutoff(question: str) -> str | None:
+    if _FOLLOWING_PERIODS.search(question):
+        anchor = question_cutoff(question)
+        return anchor[:4] + "-12-31" if anchor else None
+    return None
+
+
+def question_cutoff(question: str, *, extend_following: bool = False) -> str | None:
     """Latest unambiguous explicit date/quarter/year; no gold or reasoning access."""
+    if extend_following and (later := following_year_cutoff(question)):
+        return later
     tokens = re.findall(r"\b(?:19|20)\d{2}[-/]\d{1,2}[-/]\d{1,2}\b|"
                         r"\b(?:19|20)\d{2}\s*[- ]?Q[1-4]\b|\bQ[1-4]\s*[- ,]?\s*(?:19|20)\d{2}\b", question, re.I)
     dates = [d for t in tokens if (d := date_end(t))]

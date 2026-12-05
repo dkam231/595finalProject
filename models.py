@@ -11,6 +11,7 @@ import re
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,6 +20,16 @@ import urllib.request
 from pathlib import Path
 
 from utils import file_hash, parse_answer, stable_hash, write_json
+
+
+class RunDeadlineReached(Exception):
+    """Generation stopped at a checkpoint boundary for a Slurm requeue."""
+
+
+def check_run_deadline() -> None:
+    deadline = os.environ.get("FINANCIAL_STOP_AT")
+    if deadline and time.time() >= int(deadline):
+        raise RunDeadlineReached("Reached the allocation checkpoint deadline")
 
 
 def resolve_gguf_backend(cfg: dict) -> dict:
@@ -67,6 +78,21 @@ def check_gguf_runtime(cfg: dict, require_gpu: bool = False) -> dict:
     return info
 
 
+def output_budget(requested: int | str, prompt_tokens: int, context_size: int | None) -> int:
+    remaining = context_size - prompt_tokens if context_size else None
+    if requested == "auto":
+        if remaining is None:
+            raise ValueError("Automatic output budget requires a known context size")
+        if remaining < 1:
+            raise ValueError("Prompt fills the context window; reduce passage length/top_k or increase context")
+        return remaining
+    if not isinstance(requested, int) or isinstance(requested, bool) or requested < 1:
+        raise ValueError("max_new_tokens must be a positive integer or auto")
+    if remaining is not None and requested > remaining:
+        raise ValueError("Prompt plus output budget exceeds context; reduce passage length/top_k or output budget")
+    return requested
+
+
 class LocalGGUFServer:
     """Own one short-lived localhost native process; no external inference service.
 
@@ -80,6 +106,7 @@ class LocalGGUFServer:
         self.endpoint = None
         self.session = {}
         self.session_path = None
+        self.context_size = None
         self._old_sigterm = None
         # Explicitly bypass proxy environment variables for local-only requests.
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -140,6 +167,12 @@ class LocalGGUFServer:
                         props = self.request("/props", timeout=2)
                         if Path(props.get("model_path", "")).resolve() != Path(self.checkpoint["path"]).resolve():
                             raise ValueError("Local port belongs to a different model; refusing inference")
+                        reported_context = props.get("default_generation_settings", {}).get("n_ctx")
+                        if reported_context is not None and reported_context < opts["n_ctx"]:
+                            raise ValueError(f"Native backend loaded context {reported_context}, "
+                                             f"below the requested {opts['n_ctx']}; inspect {name}")
+                        self.context_size = opts["n_ctx"]
+                        self.session["context_size"] = self.context_size
                         if self.cfg["models"].get("require_gpu", False):
                             diagnostics = Path(name).read_text(errors="replace")
                             offload = re.findall(r"offloaded (\d+)/(\d+) layers to GPU", diagnostics)
@@ -160,7 +193,7 @@ class LocalGGUFServer:
             self.close()
             raise
 
-    def create_chat_completion(self, messages: list[dict], max_tokens: int,
+    def create_chat_completion(self, messages: list[dict], max_tokens: int | str,
                                temperature: float, seed: int) -> dict:
         if self.process is None or self.process.poll() is not None:
             raise RuntimeError("Owned native backend process is not running")
@@ -169,11 +202,12 @@ class LocalGGUFServer:
             template_request["chat_template_kwargs"] = self.template_kwargs
         prompt = self.request("/apply-template", template_request)["prompt"]
         tokens = self.request("/tokenize", {"content": prompt, "add_special": True, "parse_special": True})["tokens"]
-        if len(tokens) + max_tokens > self.cfg["models"]["gguf"]["n_ctx"]:
-            raise ValueError("Prompt plus output budget exceeds context; reduce passage length/top_k or output budget")
-        return self.request("/v1/chat/completions", {**template_request, "max_tokens": max_tokens,
-                            "temperature": temperature, "seed": seed, "stream": False,
-                            "cache_prompt": False})
+        context = self.context_size or self.cfg["models"]["gguf"]["n_ctx"]
+        budget = output_budget(max_tokens, len(tokens), context)
+        result = self.request("/v1/chat/completions", {**template_request, "max_tokens": budget,
+                              "temperature": temperature, "seed": seed, "stream": False,
+                              "cache_prompt": False})
+        return {**result, "output_token_budget": budget}
 
     def _terminate(self, signum: int, frame: object) -> None:
         self.close()
@@ -271,23 +305,38 @@ def resolve_checkpoint(cfg: dict, family: str) -> dict:
     return candidates[0]
 
 
+def _gpu_hardware() -> dict:
+    try:
+        import torch
+    except ImportError:
+        return {"cuda_available": None, "torch": "not installed"}
+    return {
+        "cuda_available": torch.cuda.is_available(),
+        "gpus": [{"name": torch.cuda.get_device_name(i),
+                  "free_bytes": torch.cuda.mem_get_info(i)[0],
+                  "total_bytes": torch.cuda.get_device_properties(i).total_memory}
+                 for i in range(torch.cuda.device_count())],
+    }
+
+
 def hardware() -> dict:
-    """Called only by inspect/run on the user's server; starts no workloads."""
+    """Report hardware without retaining a CUDA context in the calling process."""
     result = {"platform": platform.platform(), "cpu_count": os.cpu_count()}
     try:
         result["ram_available_bytes"] = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (ValueError, OSError):
         result["ram_available_bytes"] = None
+    # The memory query can claim an exclusive-process GPU until this probe exits.
     try:
-        import torch
-        result["cuda_available"] = torch.cuda.is_available()
-        result["gpus"] = [{"name": torch.cuda.get_device_name(i),
-                           "free_bytes": torch.cuda.mem_get_info(i)[0],
-                           "total_bytes": torch.cuda.get_device_properties(i).total_memory}
-                          for i in range(torch.cuda.device_count())]
-    except ImportError:
-        result["cuda_available"] = None
-        result["torch"] = "not installed"
+        probe = subprocess.run(
+            [sys.executable, "-c", "import json; from models import _gpu_hardware; print(json.dumps(_gpu_hardware()))"],
+            cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=30, check=True,
+        )
+        result.update(json.loads(probe.stdout))
+    except subprocess.CalledProcessError as exc:
+        result.update(cuda_available=None, gpu_probe_error=(exc.stderr or str(exc)).strip()[-1000:])
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        result.update(cuda_available=None, gpu_probe_error=str(exc))
     return result
 
 
@@ -297,7 +346,6 @@ class LocalLLM:
         self.template_kwargs = dict(cfg["models"].get("chat_template_kwargs", {}).get(checkpoint.get("family"), {}))
         self.model = self.tokenizer = None
         self.backend_info = resolve_gguf_backend(cfg) if checkpoint["backend"] == "gguf" else {"kind": "hf"}
-        self.hardware = hardware()
         from importlib.metadata import PackageNotFoundError, version
         self.backend_versions = {}
         for name in ("llama-cpp-python", "torch", "transformers"):
@@ -351,8 +399,9 @@ class LocalLLM:
                 parameter.requires_grad_(False)
 
     def generate(self, prompt: str, system_prompt: str | None = None,
-                 max_new_tokens: int = 1024, temperature: float = 0.0, seed: int = 542,
+                 max_new_tokens: int | str = 1024, temperature: float = 0.0, seed: int = 542,
                  cache_context: dict | None = None) -> dict:
+        check_run_deadline()
         settings = {"max_new_tokens": max_new_tokens, "temperature": temperature, "seed": seed,
                     "chat_template_kwargs": self.template_kwargs}
         key = stable_hash({"model": self.checkpoint, "prompt": prompt, "system": system_prompt,
@@ -372,16 +421,23 @@ class LocalLLM:
                   "cache_key": key, "cache_hit": False}
         try:
             self.load()
+            check_run_deadline()
             messages = ([{"role": "system", "content": system_prompt}] if system_prompt else [])
             messages.append({"role": "user", "content": prompt})
             inference_started = time.perf_counter()
             if self.checkpoint["backend"] == "gguf":
-                result = self.model.create_chat_completion(messages=messages, max_tokens=max_new_tokens,
+                # The Python binding resolves None against its own rendered chat prompt.
+                request_budget = (None if max_new_tokens == "auto" and self.backend_info["kind"] == "python"
+                                  else max_new_tokens)
+                result = self.model.create_chat_completion(messages=messages, max_tokens=request_budget,
                                                            temperature=temperature, seed=seed)
                 text = result["choices"][0]["message"]["content"] or ""
                 input_tokens = result["usage"]["prompt_tokens"]
                 output_tokens = result["usage"]["completion_tokens"]
                 finish = result["choices"][0].get("finish_reason")
+                budget = result.get("output_token_budget", request_budget)
+                if budget is None:
+                    budget = output_budget("auto", input_tokens, self.model.n_ctx())
                 reasoning = result["choices"][0]["message"].get("reasoning_content")
                 if not text and reasoning:
                     text = "<think>" + reasoning  # Reasoning-only output is not a final answer.
@@ -397,19 +453,20 @@ class LocalLLM:
                 batch = self.tokenizer(text_prompt, return_tensors="pt", add_special_tokens=False).to(self.model.device)
                 input_tokens = batch["input_ids"].shape[1]
                 context = getattr(self.model.config, "max_position_embeddings", None)
-                if context and input_tokens + max_new_tokens > context:
-                    raise ValueError("Prompt plus answer exceeds model context; reduce top_k or passage length")
-                opts = {"max_new_tokens": max_new_tokens, "do_sample": temperature > 0,
+                budget = output_budget(max_new_tokens, input_tokens, context)
+                opts = {"max_new_tokens": budget, "do_sample": temperature > 0,
                         "pad_token_id": self.tokenizer.pad_token_id or self.tokenizer.eos_token_id}
                 if temperature > 0:
                     opts["temperature"] = temperature
                 with torch.inference_mode():
                     ids = self.model.generate(**batch, **opts)[0, input_tokens:]
                 text, output_tokens = self.tokenizer.decode(ids, skip_special_tokens=True), len(ids)
-                finish = "length" if output_tokens == max_new_tokens else "stop"
+                finish = "length" if output_tokens == budget else "stop"
             output.update(text=text, parsed_answer=parse_answer(text), input_tokens=input_tokens,
-                          output_tokens=output_tokens, finish_reason=finish, status="ok",
+                          output_tokens=output_tokens, output_token_budget=budget, finish_reason=finish, status="ok",
                           inference_latency_s=time.perf_counter() - inference_started)
+        except RunDeadlineReached:
+            raise
         except Exception as exc:
             output.update(text="", parsed_answer=parse_answer(""), input_tokens=None,
                           output_tokens=None, status="error", error=f"{type(exc).__name__}: {exc}")

@@ -23,10 +23,13 @@ from utils import (append_jsonl, financial_number, load_config, parse_answer,
                    read_jsonl, stable_hash, write_json, write_jsonl)
 
 
+EXAMPLE_CONFIG = Path(__file__).resolve().parents[1] / "config.example.yaml"
+
+
 @pytest.fixture
 def cfg(tmp_path, monkeypatch):
     monkeypatch.delenv("MODEL_ROOT", raising=False)
-    c = load_config()
+    c = load_config(EXAMPLE_CONFIG)
     c["paths"] = {k: str(tmp_path / k) for k in ("models", "data", "artifacts")}
     c["retrieval"]["mode"] = "lexical"
     Path(c["paths"]["models"]).mkdir()
@@ -47,10 +50,13 @@ def sample_example():
 class FakeLLM:
     def __init__(self, *args, **kwargs):
         self.calls = []
+        self.output_budgets = []
     def generate(self, prompt, **kwargs):
         self.calls.append(prompt)
+        self.output_budgets.append(kwargs["max_new_tokens"])
         answer = '{"answer":"110","explanation":"Reported close","evidence_ids":[]}'
         return {"text": answer, "parsed_answer": parse_answer(answer), "status": "ok",
+                "finish_reason": "stop",
                 "input_tokens": 20, "output_tokens": 10, "latency_s": .01,
                 "inference_latency_s": .01, "cache_hit": False, "prompt": prompt}
     def close(self):
@@ -61,9 +67,28 @@ def test_external_model_paths(cfg, tmp_path, monkeypatch):
     external = tmp_path / "external"
     external.mkdir()
     monkeypatch.setenv("MODEL_ROOT", str(external))
-    loaded = load_config()
+    loaded = load_config(EXAMPLE_CONFIG)
     assert loaded["paths"]["models"] == str(external)
-    assert Path(load_config()["paths"]["data"]).is_absolute()
+    assert Path(loaded["paths"]["data"]).is_absolute()
+
+
+@pytest.mark.parametrize(("budget", "valid"), [
+    ("auto", True), (1024, True), (0, False), (True, False), ("1024", False), ("unlimited", False),
+])
+@pytest.mark.parametrize(("section", "key"), [
+    ("generation", "max_new_tokens"), ("experiments", "specialist_max_new_tokens"),
+])
+def test_load_config_validates_output_budget(cfg, tmp_path, budget, valid, section, key):
+    import yaml
+
+    cfg[section][key] = budget
+    snapshot = tmp_path / "snapshot.yaml"
+    snapshot.write_text(yaml.safe_dump(cfg))
+    if valid:
+        assert load_config(snapshot)[section][key] == budget
+    else:
+        with pytest.raises(ValueError, match="positive integer or auto"):
+            load_config(snapshot)
 
 
 def test_official_downloader_pins_commit_resumes_and_checks_hashes(cfg, monkeypatch):
@@ -145,6 +170,29 @@ def test_native_backend_selection_without_python_bindings(cfg, tmp_path, monkeyp
         resolve_gguf_backend(cfg)
 
 
+def test_hardware_queries_cuda_in_a_child_process(tmp_path, monkeypatch):
+    from os import getpid
+    from models import hardware
+
+    (tmp_path / "torch.py").write_text(
+        "import os\n"
+        "from types import SimpleNamespace\n"
+        "cuda = SimpleNamespace(\n"
+        "    is_available=lambda: True, device_count=lambda: 1,\n"
+        "    get_device_name=lambda i: 'GPU queried by ' + str(os.getpid()),\n"
+        "    mem_get_info=lambda i: (120, 160),\n"
+        "    get_device_properties=lambda i: SimpleNamespace(total_memory=160),\n"
+        ")\n"
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    detected = hardware()
+    assert detected["cuda_available"] is True
+    gpu, = detected["gpus"]
+    assert gpu["name"].startswith("GPU queried by ")
+    assert gpu["name"] != f"GPU queried by {getpid()}"
+    assert (gpu["free_bytes"], gpu["total_bytes"]) == (120, 160)
+
+
 @pytest.mark.parametrize("thinking", [False, True])
 def test_native_chat_context_budget_and_request_contract(cfg, monkeypatch, thinking):
     from models import LocalGGUFServer
@@ -173,8 +221,13 @@ def test_native_chat_context_budget_and_request_contract(cfg, monkeypatch, think
     phi.create_chat_completion([], 10, 0.0, 542)
     assert "chat_template_kwargs" not in calls[-1][1]
     cfg["models"]["gguf"]["n_ctx"] = 8
+    auto = server.create_chat_completion([], "auto", 0.0, 542)
+    assert auto["output_token_budget"] == calls[-1][1]["max_tokens"] == 5
     with pytest.raises(ValueError, match="exceeds context"):
         server.create_chat_completion([], 10, 0.0, 542)
+    server.context_size = 3
+    with pytest.raises(ValueError, match="fills the context"):
+        server.create_chat_completion([], "auto", 0.0, 542)
 
 
 def test_native_process_cleanup_without_starting_a_process(cfg, monkeypatch):
@@ -206,10 +259,15 @@ def test_required_gpu_refuses_cpu_before_loading(cfg, monkeypatch):
         llm.load()
 
 
-@pytest.mark.parametrize("offloaded", [32, 33])
-def test_native_verifies_full_gpu_offload(cfg, tmp_path, monkeypatch, offloaded):
+@pytest.mark.parametrize(("offloaded", "reported_context", "error"), [
+    (32, 131072, "full layer offload"),
+    (33, 32768, "below the requested 131072"),
+    (33, 131072, None),
+])
+def test_native_verifies_gpu_offload_and_context(cfg, tmp_path, monkeypatch, offloaded, reported_context, error):
     from contextlib import nullcontext
     from models import LocalGGUFServer
+    cfg["models"]["gguf"]["n_ctx"] = 131072
     monkeypatch.setenv("FINANCIAL_BACKEND_LOG_DIR", str(tmp_path))
     monkeypatch.setattr("models.os.killpg", lambda *args: None)
     probe = SimpleNamespace(bind=lambda address: None, getsockname=lambda: ("127.0.0.1", 12345))
@@ -223,15 +281,20 @@ def test_native_verifies_full_gpu_offload(cfg, tmp_path, monkeypatch, offloaded)
     monkeypatch.setattr("models.subprocess.Popen", fake_popen)
     server = LocalGGUFServer({"path": "/fake/qwen.gguf", "family": "qwen"}, cfg, {"path": "/fake/server"})
     monkeypatch.setattr(server, "request", lambda path, **kwargs:
-                        {"status": "ok"} if path == "/health" else {"model_path": "/fake/qwen.gguf"})
+                        {"status": "ok"} if path == "/health" else {
+                            "model_path": "/fake/qwen.gguf",
+                            "default_generation_settings": {"n_ctx": reported_context},
+                        })
     try:
-        if offloaded == 33:
+        if error is None:
             server.start()
             assert server.session["gpu_layers"] == {"offloaded": 33, "total": 33}
+            assert server.session["context_size"] == 131072
         else:
-            with pytest.raises(ValueError, match="full layer offload"):
+            with pytest.raises(ValueError, match=error):
                 server.start()
         command = commands[0]
+        assert command[command.index("--ctx-size") + 1] == "131072"
         assert command[command.index("--reasoning") + 1] == "on"
     finally:
         server.close()
@@ -311,6 +374,76 @@ def test_temporal_filter_and_retrieval(cfg):
     assert r.search(ex["question"], ex, top_k=1) == result
 
 
+def test_news_retrieval_respects_source_and_date_range(cfg):
+    question = "Was there positive news about ACME between February 1, 2022 and 2022-07-13?"
+    example = {**sample_example(), "task": "NewsSentiment", "cutoff": "2022-07-13"}
+    docs = [
+        sample_doc("stock", "2022-07-13", text=question),
+        sample_doc("old-news", "2022-01-31", "sentiment", text=question),
+        sample_doc("future-news", "2022-07-14", "sentiment", text=question),
+        sample_doc("tag-only", "2022-02-01", "sentiment", companies=["ACME", "OTHER"],
+                   text='{"Company": ["ACME", "OTHER"], "Text": "Positive news about a different company"}'),
+        sample_doc("news-0", "2022-05-02", "sentiment", text="ACME announces positive strategy", parent_id="news"),
+        sample_doc("news-1", "2022-05-02", "sentiment", text="ACME news", parent_id="news"),
+    ]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    result = Retriever(cfg).search(question, example)
+    assert len(result) == 2 and result[0]["parent_id"] == "news"
+    assert result[1]["id"] == "tag-only"
+
+
+def test_stock_retrieval_matches_date_metric_and_companies(cfg):
+    question = "Compare the minimum stock prices of ACME and OTHER on July 15, 2022."
+    example = {**sample_example(), "task": "StockPrice", "companies": ["ACME", "A1"], "cutoff": "2022-07-15"}
+    docs = [
+        sample_doc("wrong-metric", "2022-07-15", text=question, structured={"indicator_name": "closePrice"}),
+        sample_doc("wrong-date", "2022-07-14", text=question, structured={"indicator_name": "lowPrice"}),
+        sample_doc("acme", "2022-07-15", symbols=["A1"], structured={"indicator_name": "lowPrice"}),
+        sample_doc("other", "2022-07-15", company="Other Corporation", structured={"indicator_name": "lowPrice"}),
+    ]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    assert {d["id"] for d in Retriever(cfg).search(question, example, top_k=2)} == {"acme", "other"}
+
+
+def test_financial_retrieval_covers_requested_reporting_intervals(cfg):
+    question = "How did ACME's current net receivables change from Q4 2022 to the end of 2022?"
+    example = {**sample_example(), "task": "FinancialTable", "cutoff": "2022-12-31"}
+    docs = [
+        sample_doc("weak", "2022-12-31", "financial", text=question,
+                   structured={"indicator_name": "totalRevenue", "Interval": "Year"}),
+        sample_doc("quarter", "2022-12-02", "financial",
+                   structured={"indicator_name": "currentNetReceivables", "Interval": "Quarter"}),
+        sample_doc("year", "2022-12-31", "financial",
+                   structured={"indicator_name": "currentNetReceivables", "Interval": "Year"}),
+    ]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    assert {d["id"] for d in Retriever(cfg).search(question, example, top_k=2)} == {"quarter", "year"}
+
+
+def test_mixed_retrieval_covers_sources_and_honors_as_of(cfg):
+    question = "What was ACME's P/E ratio as of 2022-07-16, given 1000 outstanding shares?"
+    example = {**sample_example(), "task": "MultiPriceTable", "cutoff": "2022-07-31"}
+    docs = [
+        sample_doc("later", "2022-07-18", text=question, structured={"indicator_name": "closePrice"}),
+        sample_doc("close", "2022-07-15", structured={"indicator_name": "closePrice"}),
+        sample_doc("profit", "2022-07-08", "financial", structured={"indicator_name": "netIncome"}),
+        sample_doc("shares", "2022-07-16", "financial", text=question,
+                   structured={"indicator_name": "commonStockSharesOutstanding"}),
+        sample_doc("news", "2022-07-16", "sentiment", text=question),
+    ]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    assert {d["id"] for d in Retriever(cfg).search(question, example, top_k=2)} == {"close", "profit"}
+
+
+def test_mixed_route_uses_share_counts_given_for_both_companies():
+    from evidence_routing import route_evidence
+
+    query = "Is ACME's P/S higher than OTHER's, given ACME has 1000 outstanding shares and OTHER has 2000?"
+    route = route_evidence(query, {"task": "MultiPriceTable"}, {}, company_count=2)
+    assert route.metrics["financial"] == {"totalrevenue"}
+    assert set(route.sources) == {"technical", "financial"}
+
+
 def test_hhem_direction(cfg, monkeypatch):
     from detectors import HHEMDetector
     monkeypatch.setattr("detectors.detector_path", lambda *args: None)
@@ -319,13 +452,24 @@ def test_hhem_direction(cfg, monkeypatch):
     # A separate real-checkpoint smoke run is still needed to verify model.predict.
 
 
-def test_multiagent_structure_and_aggregation(cfg):
+@pytest.mark.parametrize("specialist_budget", [None, 4096, "auto"])
+def test_multiagent_structure_and_aggregation(cfg, specialist_budget):
+    cfg["generation"]["max_new_tokens"] = 8192
+    if specialist_budget is not None:
+        cfg["experiments"]["specialist_max_new_tokens"] = specialist_budget
     llm = FakeLLM()
     runner = ResearchSystems(llm, cfg)
-    out = runner.run("multiagent", sample_example(), [sample_doc()])
+    example = sample_example()
+    docs = [sample_doc("t1"), sample_doc("s1", role="sentiment"), sample_doc("f1", role="financial")]
+    out = runner.run("multiagent", example, docs)
     assert [s["role"] for s in out["specialists"]] == ["technical", "sentiment", "financial"]
+    assert all(s["consulted"] for s in out["specialists"])
+    assert all("Work independently" in prompt and "SPECIALIST REPORTS" not in prompt for prompt in llm.calls[:3])
     assert out["llm_calls"] == 4 and "SPECIALIST REPORTS" in llm.calls[-1]
     assert "original evidence" in llm.calls[-1] and out["status"] == "ok"
+    assert llm.output_budgets == [specialist_budget or 8192] * 3 + [8192]
+    runner.run("baseline", example, docs)
+    assert llm.output_budgets[-1] == 8192
 
 
 def test_removed_guarded_system_is_rejected(cfg):
@@ -358,6 +502,123 @@ def test_scoring_units_periods_and_paired():
     first = paired_comparison(baseline, treatment, 542, 100)
     assert first == paired_comparison(baseline, treatment, 542, 100)
     assert first["delta"] == .5 and first["paired_n"] == 2
+
+
+def test_answer_match_credits_short_company_and_implied_stock_price_unit():
+    from evaluation import score_example
+
+    company = {
+        "question": "As of December 31, 2022, which company has the higher annual total revenue, Nvidia or PayPal?",
+        "gold_answers": ["PayPal has the higher annual total revenue."],
+    }
+    assert score_example("PayPal", company)["answer_match"] == 1
+    assert score_example("PayPal", company)["exact_match"] == 0
+    assert score_example("Nvidia", company)["answer_match"] == 0
+
+    price = {
+        "question": "What was the low stock price of Take-Two Interactive on 2022-11-01?",
+        "gold_answer": "115.96 USD",
+    }
+    assert score_example("115.96", price)["answer_match"] == 1
+    assert score_example("115.96", price)["exact_match"] == 0
+    assert score_example("115.96 EUR", price)["answer_match"] == 0
+    assert score_example("115.97", price)["answer_match"] == 0
+    assert score_example("", price)["answer_match"] == 0
+    change = {"question": "What was the percent change in stock price?", "gold_answer": "5%"}
+    assert score_example("5", change)["answer_match"] == 0
+
+
+def test_assertion_parser_uses_final_answer_markers():
+    from assertions import extract_assertion
+
+    raw = "<think>FINAL_ANSWER: 99</think>\nFINAL_ANSWER: 1\nFINAL_ANSWER: 2\n#### 3"
+    assert extract_assertion({"text": raw}) == ("2", "explicit")
+    assert extract_assertion({"text": r"\boxed{\frac{4}{3}} #### 5"}) == (r"\frac{4}{3}", "boxed")
+    assert extract_assertion({"text": "#### 1\n#### 2"}) == ("2", "numeric_marker")
+    assert extract_assertion({"text": '<think>{"answer":"4"}'}) == (None, "unfinished_reasoning")
+    assert extract_assertion({"text": '{"answer":"4","explanation":"5"}'}) == ("4", "json")
+    assert extract_assertion({"text": '{"answer":null,"explanation":{"answer":"5"}}'}) == (None, "json")
+
+
+def test_assertion_grades_only_a_completed_final_answer():
+    from evaluation import grade_assertion
+
+    def grade(text, question, gold, finish="stop", **example_fields):
+        result = {"status": "ok", "final": {"text": text, "status": "ok", "finish_reason": finish}}
+        return grade_assertion(result, {"question": question, "gold_answer": gold, **example_fields})
+
+    exact = grade("FINAL_ANSWER: $110$", "What value was reported?", "110")
+    assert exact["correct"] is True and exact["scoring_mode"] == "normalized_exact"
+    wrong = grade("FINAL_ANSWER: 110 EUR", "What value was reported?", "110 USD")
+    assert wrong["correct"] is False and wrong["scoring_success"] is True
+    for row in (grade("FINAL_ANSWER: 110", "What value was reported?", "110", finish="length"),
+                grade("In my derivation I found 110", "What value was reported?", "110"),
+                grade("FINAL_ANSWER: approximately the same", "What changed?", "No change")):
+        assert row["correct"] is None and row["assertion_point"] == 0 and row["answer_path"] is True
+    assert grade("FINAL_ANSWER: 110", "What value was reported?", None)["assertion_eligible"] is False
+    abstention = grade("FINAL_ANSWER: Insufficient evidence", "What value was reported?", "110")
+    assert abstention["correct"] is False and abstention["answer_path"] is False
+    company = grade("FINAL_ANSWER: PayPal", "Which company has the higher annual total revenue?",
+                    "PayPal has the higher annual total revenue.")
+    assert company["correct"] is True and company["scoring_mode"] == "question_format"
+    price = grade("FINAL_ANSWER: 115.96", "What was the low stock price of Take-Two?", "115.96 USD")
+    assert price["correct"] is True and price["scoring_mode"] == "question_format"
+
+
+def test_assertion_math_verify_grades_equivalent_fractions():
+    pytest.importorskip("math_verify")
+    from evaluation import compare_assertion
+
+    assert compare_assertion("4/3", r"\frac43", {}) == (True, "math_verify", None)
+    assert compare_assertion("5/3", r"\frac43", {}) == (False, "math_verify", None)
+
+
+def test_complete_answer_accuracy_credits_only_closed_answers_at_limit():
+    from evaluation import grade_assertion
+
+    example = {"question": "What was the low stock price of Take-Two?", "gold_answer": "115.96 USD"}
+    response = {"status": "ok", "final": {"status": "ok", "finish_reason": "length"}}
+    for text in ('{"answer":"115.96"}', 'FINAL_ANSWER: 115.96\n', r'\boxed{115.96}'):
+        response["final"]["text"] = text
+        assert grade_assertion(response, example)["correct"] is None
+        assert grade_assertion(response, example, accept_complete_at_limit=True)["correct"] is True
+    for text in ('{"answer":"115.96"', '<think>{"answer":"115.96"}', 'FINAL_ANSWER: 115.96'):
+        response["final"]["text"] = text
+        grade = grade_assertion(response, example, accept_complete_at_limit=True)
+        assert grade["correct"] is None and grade["assertion_point"] == 0
+
+
+def test_assertion_reports_include_unstarted_eligible_rows(cfg):
+    from evaluation import evaluate, report
+
+    root = Path(cfg["paths"]["artifacts"]) / "results"
+    data = Path(cfg["paths"]["data"]) / "processed"
+    examples = [{"id": eid, "question": "What was the value?", "gold_answer": "1", "task": "value",
+                 "dataset_version": "v1", "eligibility": "excluded" if eid == "d" else "eligible"}
+                for eid in ("a", "b", "c", "d")]
+    write_jsonl(data / "examples.jsonl", examples)
+    write_json(root / "manifests/qwen-test.json", {"cohort_id": "test", "checkpoint": {"family": "qwen"},
+                                                 "dataset_versions": ["v1"], "systems": ["baseline", "multiagent"],
+                                                 "example_ids": [row["id"] for row in examples]})
+    for system, first_answer in (("baseline", "1"), ("multiagent", "2")):
+        write_jsonl(root / system / "qwen/test.jsonl", [
+            {"cohort_id": "test", "example_id": eid, "model": "qwen", "system": system,
+             "status": "ok", "dataset_version": "v1", "task": "value",
+             "final": {"text": json.dumps({"answer": answer}), "status": "ok", "finish_reason": finish}}
+            for eid, answer, finish in (("a", first_answer, "stop"), ("b", "1", "length"))
+        ])
+    evaluate(cfg, "qwen")
+    grades = read_jsonl(root / "summaries/evaluation-qwen.jsonl")
+    assert len(grades) == 8
+    assert all(row["scoring_error"] == "not_started" and row["correct"] is None
+               for row in grades if row["example_id"] == "c")
+    summary = {row["system"]: row for row in report(cfg, "qwen")}
+    assert summary["baseline"]["assertion_accuracy"] == pytest.approx(1 / 3)
+    assert summary["baseline"]["answer_coverage"] == pytest.approx(2 / 3)
+    assert summary["baseline"]["ungraded_n"] == 2
+    assert summary["baseline"]["complete_answer_accuracy"] == pytest.approx(2 / 3)
+    assert summary["baseline"]["complete_answers_recovered_n"] == 1
+    assert summary["multiagent"]["paired_assertion_accuracy_delta"] == pytest.approx(-1 / 3)
 
 
 def test_cache_and_partial_resume(tmp_path):
@@ -408,6 +669,20 @@ def test_run_numbers_are_unique_for_concurrent_reservations(tmp_path):
         paths = list(workers.map(lambda _: reserve_numbered_run(tmp_path / "runs"), range(8)))
     assert len({path.name for path in paths}) == 8
     assert {path.name for path in paths} == {f"run_{i:04d}" for i in range(1, 9)}
+
+
+def test_multiagent_resume_requires_matching_launcher(tmp_path):
+    from utils import begin_run_attempt, reserve_numbered_run
+    run = reserve_numbered_run(tmp_path / "runs")
+    begin_run_attempt(run, {"model": "all"}, "job-1", system="multiagent")
+    run_metadata = run / "run.json"
+    saved = run_metadata.read_text()
+    assert json.loads(saved)["system"] == "multiagent"
+    with pytest.raises(ValueError, match="matching launcher"):
+        begin_run_attempt(run, None, "wrong-job", system="baseline")
+    assert run_metadata.read_text() == saved
+    attempt = begin_run_attempt(run, None, "job-2", system="multiagent")
+    assert attempt.name == "attempt_0002"
 
 
 def test_interrupted_attempt_and_uncached_resume(tmp_path):
@@ -462,6 +737,35 @@ def test_progress_monitor_selected_total_and_stage(tmp_path):
     assert monitor.current_stage(tmp_path, metadata) == "qwen/01_generate (exit 0)"
 
 
+def test_deadline_preserves_progress_for_resume(cfg, monkeypatch):
+    import main
+    from models import RunDeadlineReached
+
+    processed = Path(cfg["paths"]["data"]) / "processed"
+    example = {**sample_example(), "eligibility": "eligible"}
+    write_jsonl(processed / "examples.jsonl", [example, {**example, "id": "q2"}])
+    write_jsonl(processed / "documents.jsonl", [sample_doc()])
+    (Path(cfg["paths"]["models"]) / "qwen.gguf").write_bytes(b"GGUF")
+    monkeypatch.setattr("models.LocalLLM", FakeLLM)
+    monkeypatch.setattr("models.hardware", lambda: {"cuda_available": False})
+    budgets = iter([True, False])
+
+    def check_deadline():
+        if not next(budgets):
+            raise RunDeadlineReached
+
+    args = SimpleNamespace(model="qwen", system="baseline", command="run", limit=None,
+                           no_cache=False, retry_errors=False)
+    monkeypatch.setattr(main, "check_run_deadline", check_deadline)
+    with pytest.raises(RunDeadlineReached):
+        main.run_experiments(cfg, args)
+    trace, = (Path(cfg["paths"]["artifacts"]) / "results/baseline/qwen").glob("*.jsonl")
+    assert len(read_jsonl(trace)) == 1
+    monkeypatch.setattr(main, "check_run_deadline", lambda: None)
+    main.run_experiments(cfg, args)
+    assert {row["example_id"] for row in read_jsonl(trace)} == {"q1", "q2"}
+
+
 def test_mock_end_to_end(cfg, monkeypatch):
     """Actual normalize/index/CLI orchestration/evaluate/report; only LLM is fake."""
     import main
@@ -486,6 +790,349 @@ def test_mock_end_to_end(cfg, monkeypatch):
     rows = evaluate(cfg, "qwen")
     assert len(rows) == 2 and all(r["status"] == "ok" for r in rows)
     assert all(r.get("exact_match") == 1 for r in rows if r["status"] == "ok")
+    assert all(r["answer_match"] == 1 for r in rows)
+    assert all(r["correct"] is True for r in rows)
     tables = report(cfg, "qwen")
     assert len(tables) == 2
+    assert all(r["answer_match_over_attempted"] == 1 for r in tables)
+    assert next(r for r in tables if r["system"] == "multiagent")["paired_answer_match_delta"] == 0
+    assert all(r["assertion_accuracy"] == 1 for r in tables)
     assert list((Path(cfg["paths"]["artifacts"]) / "plots").glob("*.png"))
+
+
+def test_multiagent_skips_specialists_without_routed_evidence(cfg):
+    llm = FakeLLM()
+    out = ResearchSystems(llm, cfg).run("multiagent", sample_example(), [sample_doc()])
+    consulted = {s["role"]: s["consulted"] for s in out["specialists"]}
+    assert consulted == {"technical": True, "sentiment": False, "financial": False}
+    assert out["llm_calls"] == 2 and len(llm.calls) == 2 and out["status"] == "ok"
+    assert "SPECIALIST ROLE: technical" in llm.calls[0] and "Not consulted" in llm.calls[-1]
+    empty = ResearchSystems(FakeLLM(), cfg).run("multiagent", sample_example(), [])
+    assert empty["llm_calls"] == 1 and not any(s["consulted"] for s in empty["specialists"])
+
+
+@pytest.mark.parametrize(("query", "expected"), [
+    ("What was the stock price of ACME on 2022-03-04?", set()),  # no metric filter: every OHLC row already passes
+    ("How did the stock price of ACME change from 2022-03-01 to 2022-03-04?",
+     {"openprice", "highprice", "lowprice", "closeprice"}),
+    ("Which company has the higher P/E ratio on December 31, 2022, given ACME has 1000 shares and OTHER has 2000 shares?",
+     {"openprice", "highprice", "lowprice", "closeprice"}),
+    ("What was the closing stock price of ACME on 2022-03-04?", {"closeprice"}),
+    ("What was the high stock price of ACME on 2022-03-04?", {"highprice"}),
+])
+def test_focused_routing_admits_ohlc_for_generic_stock_price(query, expected):
+    from evidence_routing import metric_pattern, route_evidence
+    patterns = {"technical": {name.lower(): metric_pattern(name) for name in ("openPrice", "highPrice", "lowPrice", "closePrice")}}
+    focused = route_evidence(query, {"task": "StockPrice"}, patterns, company_count=2, focused=True)
+    assert focused.metrics["technical"] == expected
+    legacy = route_evidence(query, {"task": "StockPrice"}, patterns, company_count=2, focused=False)
+    assert legacy.metrics["technical"] <= {"closeprice", "highprice"}
+
+
+def test_bm25_reserves_exact_inputs_and_reports_missing_values(cfg):
+    cfg["retrieval"]["mode"] = "bm25"
+    query = "What were the closing stock prices for ACME and Other on June 30, 2023?"
+    example = {**sample_example(), "question": query, "task": "StockPrice", "companies": ["ACME", "Other"]}
+    row = {"indicator_name": "closePrice", "indicator_value": "110", "unit": "USD"}
+    docs = [
+        sample_doc("acme", structured={**row, "other_field": "unrelated"}, text="unrelated text"),
+        sample_doc("other-future", "2023-07-01", company="Other", structured=row),
+        sample_doc("other-missing", company="Other", structured={**row, "indicator_value": "N/A"}),
+    ]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    retriever = Retriever(cfg)
+    retriever.build()
+    trace = {}
+    found = retriever.search(query, example, trace=trace)
+    assert [doc["id"] for doc in found] == ["acme"]
+    assert json.loads(found[0]["text"]) == {"indicator_name": "closePrice", "indicator_value": "110", "unit": "USD"}
+    by_company = {item["company"]: item for item in trace["required_inputs"]}
+    assert by_company["ACME"]["evidence_id"] == "acme"
+    assert by_company["Other"]["status"] == "no_matching_candidate"
+    llm = FakeLLM()
+    ResearchSystems(llm, cfg).run("baseline", example, found, missing_inputs=(by_company["Other"],))
+    assert "RETRIEVAL GAPS" in llm.calls[0] and "closeprice" in llm.calls[0]
+
+
+def test_bm25_news_excerpts_keep_the_company_and_matching_fact(cfg):
+    cfg["retrieval"]["mode"] = "bm25"
+    cfg["retrieval"]["max_evidence_chars"] = 800
+    query = "Is there positive financial news about ACME between June 1, 2023 and June 30, 2023?"
+    example = {**sample_example(), "question": query, "task": "NewsSentiment"}
+    body = "Unrelated background. " * 100 + "ACME reported earnings above expectations and revenue growth."
+    doc = sample_doc("story", role="sentiment", text=json.dumps({"Text": body}))
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", [doc])
+    retriever = Retriever(cfg)
+    retriever.build()
+    trace = {}
+    found = retriever.search(query, example, trace=trace)
+    assert len(found) == 1 and "ACME reported earnings above expectations" in found[0]["text"]
+    assert trace["evidence_chars"] <= 800
+    assert trace["required_inputs"][0]["evidence_id"] == "story"
+
+
+@pytest.mark.parametrize("system", ["baseline", "multiagent"])
+def test_verified_table_change_uses_both_periods_and_skips_inference(cfg, system):
+    cfg["retrieval"]["mode"] = "bm25"
+    question = "How did ACME's current net receivables change from Q4 2022 to the end of 2022?"
+    example = {**sample_example(), "question": question, "task": "FinancialTable", "cutoff": "2022-12-31"}
+    metric = {"indicator_name": "currentNetReceivables", "indicator_value": "2,070,000,000", "unit": "USD"}
+    docs = [
+        sample_doc("quarter", "2022-12-02", "financial",
+                   structured={**metric, "Date": "2022-12-02", "Interval": "Quarter"}),
+        sample_doc("year", "2022-12-31", "financial",
+                   structured={**metric, "Date": "2022-12-31", "Interval": "Year"}),
+    ]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    retriever = Retriever(cfg)
+    retriever.build()
+    trace = {}
+    found = retriever.search(question, example, trace=trace)
+    inputs = tuple(trace["required_inputs"])
+    llm = FakeLLM()
+    runner = ResearchSystems(llm, cfg)
+    default = runner.run(system, example, found, required_inputs=inputs)
+    assert default["answer_source"] == "model" and llm.calls
+    assert "VERIFIED TABLE FINDING" not in llm.calls[-1]
+    cfg["experiments"]["verified_table_findings"] = True
+    with_finding = runner.run(system, example, found, required_inputs=inputs)
+    assert with_finding["answer_source"] == "model" and len(llm.calls) == default["llm_calls"] * 2
+    assert '"answer": "No change"' in llm.calls[-1]
+    assert {doc["id"]: (doc["structured"]["record_date"], doc["structured"]["interval"]) for doc in found} == {
+        "quarter": ("2022-12-02", "Quarter"), "year": ("2022-12-31", "Year"),
+    }
+    assert "question_period" not in llm.calls[-1]
+    cfg["experiments"]["verified_table_answers"] = True
+    out = runner.run(system, example, found, required_inputs=inputs)
+    assert out["answer_source"] == "verified_table" and out["llm_calls"] == 0
+    assert out["final"]["parsed_answer"]["answer"] == "No change"
+    assert out["final"]["parsed_answer"]["evidence_ids"] == ["quarter", "year"]
+    assert out["invalid_citations"] == []
+
+    ambiguous = ({**inputs[0], "matching_parents": 2}, inputs[1])
+    fallback = runner.run(system, example, found, required_inputs=ambiguous)
+    assert fallback["answer_source"] == "model" and llm.calls
+
+
+def test_verified_price_lookup_preserves_company_pairs(cfg):
+    cfg["retrieval"]["mode"] = "bm25"
+    cfg["experiments"]["verified_table_answers"] = True
+    question = "What were the closing stock prices for ACME and Other on June 30, 2023?"
+    example = {**sample_example(), "question": question, "task": "StockPrice", "companies": ["ACME", "Other"]}
+    row = {"indicator_name": "closePrice", "unit": "USD"}
+    docs = [
+        sample_doc("acme", structured={**row, "indicator_value": "121.89"}),
+        sample_doc("other", company="Other", structured={**row, "indicator_value": "56.17"}),
+    ]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    retriever = Retriever(cfg)
+    retriever.build()
+    trace = {}
+    found = retriever.search(question, example, trace=trace)
+    llm = FakeLLM()
+    runner = ResearchSystems(llm, cfg)
+    out = runner.run("baseline", example, found, required_inputs=tuple(trace["required_inputs"]))
+    assert json.loads(out["final"]["text"])["answer"] == {"ACME": "121.89 USD", "Other": "56.17 USD"}
+    assert out["llm_calls"] == 0
+    partial = runner.run("baseline", example, found, required_inputs=tuple(trace["required_inputs"][:1]))
+    assert partial["answer_source"] == "model"
+    comparison = {**example, "question": "What was the closing price of ACME compared to Other on June 30, 2023?"}
+    assert runner.run("baseline", comparison, found, required_inputs=tuple(trace["required_inputs"]))[
+        "answer_source"] == "model"
+    cfg["experiments"]["verified_table_answers"] = False
+    model = runner.run("baseline", example, found, required_inputs=tuple(trace["required_inputs"]))
+    assert model["answer_source"] == "model" and model["llm_calls"] == 1
+
+
+def test_financial_routing_prefers_full_metric_with_punctuation():
+    from evidence_routing import metric_pattern, route_evidence
+
+    metrics = {name.lower(): metric_pattern(name) for name in ("amortization", "depreciationDepletionAndAmortization")}
+    question = "How did ACME's depreciation, depletion, and amortization change from Q1 2022 to Q3 2022?"
+    result = route_evidence(question, {"task": "FinancialTable"}, {"financial": metrics}, focused=True)
+    assert result.metrics["financial"] == {"depreciationdepletionandamortization"}
+
+
+@pytest.mark.parametrize("question", [
+    "What was ACME's quarterly gross profit on May 4, 2022?",
+    "As of May 4, 2022, what was ACME's quarterly gross profit?",
+])
+def test_bm25_financial_snapshots_use_latest_available_report(cfg, question):
+    cfg["retrieval"]["mode"] = "bm25"
+    example = {**sample_example(), "question": question, "task": "FinancialTable",
+               "period": None, "cutoff": "2022-06-30"}
+    row = {"indicator_name": "grossProfit", "indicator_value": "360000", "unit": "USD", "interval": "Quarter"}
+    docs = [
+        sample_doc("older", "2022-05-04", "financial", structured={**row, "Date": "2022-03-31"}),
+        sample_doc("closest", "2022-05-03", "financial", period="2022-04-29", structured=row),
+        sample_doc("late", "2022-05-05", "financial", period="2022-04-30", structured=row),
+        sample_doc("annual", "2022-05-04", "financial", period="2022-05-04",
+                   structured={**row, "interval": "Year"}),
+    ]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    retriever = Retriever(cfg)
+    retriever.build()
+    trace = {}
+    found = retriever.search(question, example, trace=trace)
+    assert [doc["id"] for doc in found] == ["closest"]
+    assert trace["required_inputs"][0]["matching_parents"] == 1
+    assert found[0]["structured"]["period"] == "2022-04-29"
+    assert found[0]["structured"]["interval"] == "Quarter"
+    assert "question_period" not in found[0]["structured"]
+    assert "period_match" not in found[0]["structured"]
+    assert trace["required_inputs"][0]["match_policy"] == "latest_on_or_before"
+
+
+def test_bm25_keeps_extra_financial_rows_when_a_required_period_is_missing(cfg):
+    cfg["retrieval"]["mode"] = "bm25"
+    question = "How did ACME's gross profit change from Q1 2022 to Q2 2022?"
+    example = {**sample_example(), "question": question, "task": "FinancialTable",
+               "period": None, "cutoff": "2022-06-30"}
+    row = {"indicator_name": "grossProfit", "indicator_value": "360000", "unit": "USD", "interval": "Quarter"}
+    docs = [
+        sample_doc("quarter", "2022-03-31", "financial", structured=row),
+        sample_doc("extra", "2022-06-30", "financial", structured={**row, "interval": "Year"}),
+    ]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    retriever = Retriever(cfg)
+    retriever.build()
+    trace = {}
+    found = retriever.search(question, example, trace=trace)
+    assert [doc["id"] for doc in found] == ["quarter", "extra"]
+    assert [item["status"] for item in trace["required_inputs"]] == ["packed", "no_matching_candidate"]
+    assert "question_period" not in found[1]["structured"]
+    cfg["retrieval"]["keep_partial_sources"] = False
+    assert [doc["id"] for doc in retriever.search(question, example)] == ["quarter"]
+
+
+def test_news_guidance_is_experimental_and_applies_only_to_yes_no_news(cfg):
+    example = {**sample_example(), "task": "NewsSentiment", "question": "Is there any positive news about ACME?"}
+    llm = FakeLLM()
+    runner = ResearchSystems(llm, cfg)
+    docs = [sample_doc(role="sentiment")]
+    runner.run("baseline", example, docs)
+    assert "one in-window excerpt" not in llm.calls[-1]
+    cfg["experiments"]["news_yes_no_guidance"] = True
+    runner.run("multiagent", example, docs)
+    assert all("one in-window excerpt" in prompt for prompt in llm.calls[-2:])
+    runner.run("baseline", {**example, "question": "What did the news about ACME say?"}, docs)
+    assert "one in-window excerpt" not in llm.calls[-1]
+
+
+def test_forced_answer_changes_only_final_prompts(cfg, monkeypatch):
+    from systems import FORCED_ANSWER_SYSTEM_PROMPT, SYSTEM_PROMPT
+
+    llm = FakeLLM()
+    prompts = []
+    generate = llm.generate
+
+    def record(prompt, **kwargs):
+        prompts.append(kwargs["system_prompt"])
+        return generate(prompt, **kwargs)
+
+    monkeypatch.setattr(llm, "generate", record)
+    runner = ResearchSystems(llm, cfg)
+    runner.run("baseline", sample_example(), [])
+    assert prompts[-1] == SYSTEM_PROMPT
+    assert "State insufficient evidence." in llm.calls[-1]
+
+    cfg["experiments"]["force_final_answer"] = True
+    runner.run("baseline", sample_example(), [])
+    assert prompts[-1] == FORCED_ANSWER_SYSTEM_PROMPT
+    assert "State insufficient evidence." not in llm.calls[-1]
+    assert '"Best guess:"' in prompts[-1]
+
+    runner.run("multiagent", sample_example(), [sample_doc()])
+    assert prompts[-2:] == [SYSTEM_PROMPT, FORCED_ANSWER_SYSTEM_PROMPT]
+
+
+@pytest.mark.parametrize(("wording", "expected"), [
+    ("working capital", {"totalcurrentassets", "totalcurrentliabilities"}),
+    ("ROE", {"netincome", "totalshareholderequity"}),
+    ("return on assets", {"netincome", "totalassets"}),
+    ("book value per share", {"totalshareholderequity", "commonstocksharesoutstanding"}),
+    ("undervalued", {"totalshareholderequity", "commonstocksharesoutstanding"}),
+    ("relies on debt", {"shortlongtermdebttotal", "shorttermdebt", "longtermdebt", "totalshareholderequity"}),
+])
+def test_derived_financial_metric_inputs(wording, expected):
+    from evidence_routing import route_evidence
+
+    plan = route_evidence(f"How does ACME compare by {wording} in 2022?", {"task": "FinancialTable"}, {},
+                          focused=True, options={"derived_metrics": True})
+    assert plan.metrics["financial"] == expected
+
+
+def test_expanded_financial_metric_matching():
+    from evidence_routing import metric_pattern, route_evidence
+
+    names = ["paymentsForRepurchaseOfCommonStock", "commonStock", "shortLongTermDebtTotal",
+             "dividendPayout", "dividendPayoutCommonStock", "netIncome", "netIncomeFromContinuingOperations"]
+    patterns = {"financial": {name.lower(): metric_pattern(name, expanded=True) for name in names}}
+    public = {"task": "FinancialTable"}
+    options = {"expanded_metric_matching": True}
+    repurchase = route_evidence("What was the payment for repurchase of common stock in 2022?", public, patterns,
+                                focused=True, options=options)
+    assert repurchase.metrics["financial"] == {"paymentsforrepurchaseofcommonstock"}
+    debt = route_evidence("What was ACME's total debt in 2022?", public, patterns, options=options)
+    assert debt.metrics["financial"] == {"shortlongtermdebttotal"}
+    combined = route_evidence("What were ACME's dividend payout and net income in 2022?", public, patterns,
+                              options=options)
+    assert combined.metrics["financial"] == {"dividendpayout", "dividendpayoutcommonstock",
+                                             "netincome", "netincomefromcontinuingoperations"}
+    assert {slot[-1] for slot in combined.required_slots({"acme"})} == {"dividendpayout", "netincome"}
+
+
+def test_bm25_quarter_questions_pack_all_four_quarters(cfg):
+    cfg["retrieval"]["mode"] = "bm25"
+    question = "In which quarters did ACME incur an interest expense greater than 15 million USD in 2022?"
+    example = {**sample_example(), "task": "FinancialTable", "question": question, "cutoff": "2022-12-31"}
+    row = {"indicator_name": "interestExpense", "indicator_value": 20_000_000, "unit": "USD"}
+    docs = [sample_doc(f"q{i}", date, "financial", structured={**row, "interval": "Quarter"})
+            for i, date in enumerate(("2022-03-31", "2022-06-30", "2022-09-30", "2022-12-31"), 1)]
+    docs.append(sample_doc("annual", "2022-12-31", "financial", structured={**row, "interval": "Year"}))
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    retriever = Retriever(cfg)
+    retriever.build()
+    trace = {}
+    assert {doc["id"] for doc in retriever.search(question, example, trace=trace)} == {"q1", "q2", "q3", "q4"}
+    assert len(trace["required_inputs"]) == 4
+    assert all(item["status"] == "packed" and item["interval"] == "quarter" for item in trace["required_inputs"])
+    cfg["retrieval"]["quarter_coverage"] = False
+    assert {doc["id"] for doc in retriever.search(question, example)} == {"annual"}
+
+
+@pytest.mark.parametrize(("phrase", "window"), [
+    ("last quarter of 2022", ("2022-10-01", "2022-12-31", "quarter")),
+    ("fourth quarter of 2022", ("2022-10-01", "2022-12-31", "quarter")),
+    ("first half of 2022", ("2022-01-01", "2022-06-30", None)),
+    ("second half of 2022", ("2022-07-01", "2022-12-31", None)),
+])
+def test_spelled_out_question_periods(phrase, window):
+    from evidence_routing import Period, route_evidence
+
+    plan = route_evidence(f"What was ACME's gross profit in the {phrase}?", {"task": "FinancialTable"}, {},
+                          options={"period_phrases": True})
+    assert plan.periods == (Period(*window),)
+
+
+def test_following_quarters_extend_cutoff_and_pack_later_rows(cfg):
+    from data import question_cutoff
+
+    cfg["retrieval"]["mode"] = "bm25"
+    query = ("If ACME's cost of revenue had been 5% lower on 2022-03-31, "
+             "how would this affect it in the following quarters?")
+    example = {**sample_example(), "task": "FinancialTable", "question": query, "cutoff": "2022-03-31"}
+    value = {"indicator_name": "costOfRevenue", "indicator_value": 110, "interval": "Quarter", "unit": "USD"}
+    docs = [sample_doc(f"q{i}", date, "financial", structured=value)
+            for i, date in enumerate(("2022-03-31", "2022-06-30", "2022-09-30", "2022-12-31", "2023-03-31"), 1)]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    retriever = Retriever(cfg)
+    retriever.build()
+    trace = {}
+    assert question_cutoff(query) == "2022-03-31"
+    assert question_cutoff(query, extend_following=True) == "2022-12-31"
+    assert {doc["id"] for doc in retriever.search(query, example, trace=trace)} == {"q1", "q2", "q3", "q4"}
+    assert trace["extended_cutoff"] == "2022-12-31"
+    assert len(trace["required_inputs"]) == 4 and all(x["status"] == "packed" for x in trace["required_inputs"])
+    cfg["retrieval"]["extend_following_cutoff"] = False
+    assert {doc["id"] for doc in retriever.search(query, example)} == {"q1"}

@@ -86,6 +86,17 @@ def current_stage(run: Path, metadata: dict) -> str:
     return match[1] + (f" (exit {match[3]})" if match[2] == "Exit status" else "")
 
 
+def model_run(run: Path, metadata: dict, family: str) -> tuple[Path, dict]:
+    worker_root = metadata.get("models", {}).get(family, {}).get("worker_root")
+    if worker_root:
+        candidates = sorted((run / worker_root).glob("run_*/run.json"))
+        if len(candidates) > 1:
+            raise ValueError(f"Multiple numbered runs in the {family} worker directory")
+        if candidates:
+            return candidates[0].parent, read_json(candidates[0])
+    return run, metadata
+
+
 def run_monitor(run: Path, interval: float, once: bool = False) -> int:
     try:
         from tqdm import tqdm
@@ -96,14 +107,17 @@ def run_monitor(run: Path, interval: float, once: bool = False) -> int:
     if not metadata:
         raise ValueError(f"No run metadata: {run / 'run.json'}")
     model = metadata["request"]["model"]
+    system = metadata.get("system", "baseline")
+    systems = ("baseline", "multiagent") if system == "all" else (system,)
     families = ["qwen", "phi", "llama"] if model == "all" else [model]
-    tails: dict[str, TraceTail] = {}
+    tails: dict[tuple[str, str], TraceTail] = {}
     interactive = sys.stderr.isatty()
     print(f"Monitoring {run} (read-only; Ctrl-C stops this monitor only)", flush=True)
     print("Processed counts include exclusions/errors. ETA is approximate and starts when monitoring attaches.", flush=True)
     stage = tqdm(total=None, desc="Pipeline", position=0, disable=not interactive,
                  bar_format="{desc} | elapsed {elapsed}")
-    bars = {family: tqdm(total=selected_total(run, metadata, family), desc=f"{family} baseline",
+    bars = {family: tqdm(total=(total * len(systems) if (total := selected_total(run, metadata, family)) else None),
+                         desc=f"{family} {system}",
                          unit="question", position=i, dynamic_ncols=True, mininterval=interval,
                          disable=not interactive) for i, family in enumerate(families, 1)}
     previous = None
@@ -112,17 +126,22 @@ def run_monitor(run: Path, interval: float, once: bool = False) -> int:
         while True:
             metadata = read_json(run / "run.json")
             summary = {"run": run.name, "status": metadata.get("status"), "stage": current_stage(run, metadata)}
+            stages = {}
             for family in families:
-                files = sorted((run / "results/baseline" / family).glob("*.jsonl"))
-                if len(files) > 1:
-                    raise ValueError(f"Multiple {family} cohorts; refusing to combine their progress")
+                family_run, family_meta = model_run(run, metadata, family)
                 counts = {"processed": 0, "answered": 0, "excluded": 0, "errors": 0}
-                if files:
-                    tail = tails.setdefault(family, TraceTail(files[0]))
-                    tail.update()
-                    counts = tail.counts()
+                for condition in systems:
+                    files = sorted((family_run / "results" / condition / family).glob("*.jsonl"))
+                    if len(files) > 1:
+                        raise ValueError(f"Multiple {family} {condition} cohorts; refusing to combine their progress")
+                    if files:
+                        tail = tails.setdefault((family, condition), TraceTail(files[0]))
+                        tail.update()
+                        for key, value in tail.counts().items():
+                            counts[key] += value
                 bar = bars[family]
-                bar.total = selected_total(run, metadata, family)
+                total = selected_total(family_run, family_meta, family) or selected_total(run, metadata, family)
+                bar.total = total * len(systems) if total is not None else None
                 if family not in initialized or counts["processed"] < bar.n:
                     bar.reset(total=bar.total)
                     # Already-saved records are initial coverage, not newly timed work.
@@ -130,17 +149,31 @@ def run_monitor(run: Path, interval: float, once: bool = False) -> int:
                     initialized.add(family)
                 else:
                     bar.update(counts["processed"] - bar.n)
-                state = metadata.get("models", {}).get(family, {}).get("status", "pending")
+                state = family_meta.get("models", {}).get(family, {}).get("status", "pending")
+                if family_run != run:
+                    stages[family] = current_stage(family_run, family_meta)
+                    worker_status = family_meta.get("status", "pending")
+                    if state == "pending" or worker_status in {"failed", "interrupted", "completed"}:
+                        state = worker_status
                 bar.set_postfix(state=state, answered=counts["answered"], excluded=counts["excluded"],
                                 errors=counts["errors"], refresh=False)
                 bar.refresh()
                 summary[family] = {**counts, "total": bar.total, "state": state}
+            if metadata.get("layout") == "model_jobs":
+                summary["stage"] = " | ".join(f"{name} {value}" for name, value in stages.items()) or "waiting for jobs"
+                states = {summary[family]["state"] for family in families}
+                if states == {"completed"}:
+                    summary["status"] = "completed"
+                elif states <= {"failed", "completed", "submission_failed"}:
+                    summary["status"] = "failed"
+                elif states & {"running", "interrupted", "completed"}:
+                    summary["status"] = "running"
             stage.set_description_str(f"{run.name}: {summary['status']} | {summary['stage']}", refresh=True)
             if not interactive and summary != previous:
                 print(json.dumps(summary), flush=True)
             previous = summary
-            if once or metadata.get("status") in {"completed", "failed", "interrupted"}:
-                print(f"\nSaved status: {metadata.get('status')}. Latest stage: {summary['stage']}", flush=True)
+            if once or summary["status"] in {"completed", "failed", "interrupted"}:
+                print(f"\nSaved status: {summary['status']}. Latest stage: {summary['stage']}", flush=True)
                 return 0
             time.sleep(interval)
     except KeyboardInterrupt:

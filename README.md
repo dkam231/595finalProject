@@ -90,6 +90,8 @@ parent/
     ├── requirements.txt
     ├── README.md
     ├── baseline_summary.ipynb         # Walkthrough and saved baseline results
+    ├── notebooks/final_results.ipynb  # Final graded results, tokens and latency (built from final_results.py)
+    ├── scripts/build_results_notebook.py  # Rebuilds that notebook from saved files
     ├── train.sh                       # Slurm/interactive GPU baseline launcher
     ├── scripts/monitor_progress.py    # Read-only live tqdm display for an existing run
     ├── .gitignore
@@ -917,6 +919,13 @@ the corrected preprocessing still needs real-data server validation. The synthet
 schema regression tests pass as part of the 32-test unit/contract suite.
 
 ## 19. Results and conclusions
+
+**Final results:** `notebooks/final_results.ipynb` has accuracy under all three graders, the paired
+C1 vs C3 tests, outcomes, tokens and latency for the full routing run. It reads saved files only.
+The [calculation-rules run config](configs/calcrules-full.yaml) records the settings for those results.
+Rebuild the notebook on a compute node with
+`python scripts/build_results_notebook.py --execute`. The table below records the state
+before the runs and is kept for history.
 
 | Deliverable | Current state |
 |---|---|

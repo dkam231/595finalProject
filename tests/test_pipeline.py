@@ -1046,6 +1046,66 @@ def test_forced_answer_changes_only_final_prompts(cfg, monkeypatch):
     assert prompts[-2:] == [SYSTEM_PROMPT, FORCED_ANSWER_SYSTEM_PROMPT]
 
 
+def test_calculation_rules_reach_every_call_only_when_enabled(cfg, monkeypatch):
+    from systems import CALCULATION_RULES, FORCED_ANSWER_SYSTEM_PROMPT, SYSTEM_PROMPT
+
+    llm = FakeLLM()
+    prompts = []
+    generate = llm.generate
+
+    def record(prompt, **kwargs):
+        prompts.append(kwargs["system_prompt"])
+        return generate(prompt, **kwargs)
+
+    monkeypatch.setattr(llm, "generate", record)
+    runner = ResearchSystems(llm, cfg)
+    runner.run("multiagent", sample_example(), [sample_doc()])
+    assert prompts[-2:] == [SYSTEM_PROMPT, SYSTEM_PROMPT]
+
+    cfg["experiments"]["calculation_rules"] = True
+    runner.run("baseline", sample_example(), [sample_doc()])
+    assert prompts[-1] == SYSTEM_PROMPT + " " + CALCULATION_RULES
+    runner.run("multiagent", sample_example(), [sample_doc()])
+    assert prompts[-2:] == [SYSTEM_PROMPT + " " + CALCULATION_RULES] * 2
+
+    cfg["experiments"]["force_final_answer"] = True
+    runner.run("multiagent", sample_example(), [sample_doc()])
+    assert prompts[-2:] == [SYSTEM_PROMPT + " " + CALCULATION_RULES,
+                            FORCED_ANSWER_SYSTEM_PROMPT + " " + CALCULATION_RULES]
+    assert "use them directly" in CALCULATION_RULES and "P/E = stock price / earnings per share" in CALCULATION_RULES
+
+
+def test_explanation_first_reorders_keys_in_every_prompt_only_when_enabled(cfg, monkeypatch):
+    from systems import CALCULATION_RULES, FORCED_ANSWER_SYSTEM_PROMPT, SYSTEM_PROMPT, explanation_first
+
+    llm = FakeLLM()
+    prompts = []
+    generate = llm.generate
+
+    def record(prompt, **kwargs):
+        prompts.append(kwargs["system_prompt"])
+        return generate(prompt, **kwargs)
+
+    monkeypatch.setattr(llm, "generate", record)
+    runner = ResearchSystems(llm, cfg)
+    runner.run("multiagent", sample_example(), [sample_doc()])
+    assert prompts[-2:] == [SYSTEM_PROMPT, SYSTEM_PROMPT]
+
+    cfg["experiments"]["explanation_first"] = True
+    for base in (SYSTEM_PROMPT, FORCED_ANSWER_SYSTEM_PROMPT):
+        rewritten = explanation_first(base)
+        assert rewritten.index("explanation (") < rewritten.index("answer (") < rewritten.index("evidence_ids (")
+    runner.run("multiagent", sample_example(), [sample_doc()])
+    assert prompts[-2:] == [explanation_first(SYSTEM_PROMPT)] * 2
+
+    cfg["experiments"].update(calculation_rules=True, force_final_answer=True)
+    runner.run("multiagent", sample_example(), [sample_doc()])
+    assert prompts[-2:] == [explanation_first(SYSTEM_PROMPT) + " " + CALCULATION_RULES,
+                            explanation_first(FORCED_ANSWER_SYSTEM_PROMPT) + " " + CALCULATION_RULES]
+    with pytest.raises(ValueError):
+        explanation_first("Return a JSON object with keys answer and explanation.")
+
+
 @pytest.mark.parametrize(("wording", "expected"), [
     ("working capital", {"totalcurrentassets", "totalcurrentliabilities"}),
     ("ROE", {"netincome", "totalshareholderequity"}),
@@ -1136,3 +1196,114 @@ def test_following_quarters_extend_cutoff_and_pack_later_rows(cfg):
     assert len(trace["required_inputs"]) == 4 and all(x["status"] == "packed" for x in trace["required_inputs"])
     cfg["retrieval"]["extend_following_cutoff"] = False
     assert {doc["id"] for doc in retriever.search(query, example)} == {"q1"}
+
+
+def test_inference_input_can_withhold_the_task_label():
+    ex = {"id": "x", "question": "Q?", "task": "FinancialTable", "company": "ACME", "companies": ["ACME"],
+          "period": None, "cutoff": "2022-12-31", "dataset_version": "v1", "gold_answers": ["PRIVATE"]}
+    assert inference_input(ex)["task"] == "FinancialTable"
+    hidden = inference_input(ex, expose_task=False)
+    assert "task" not in hidden and "PRIVATE" not in json.dumps(hidden)
+    assert hidden == {k: v for k, v in inference_input(ex).items() if k != "task"}
+
+
+@pytest.mark.parametrize("question, expected", [
+    ("Is there any positive news about ACME from 2022-02-01 to 2022-07-13?", ("sentiment",)),
+    ("What was ACME's closing stock price on 2022-07-13?", ("technical",)),
+    ("How did ACME's total revenue change from Q1 2022 to Q3 2022?", ("financial",)),
+    ("What happened with ACME in 2022?", ()),
+])
+def test_routing_without_a_task_label_uses_the_question_wording(question, expected):
+    from evidence_routing import metric_pattern, route_evidence
+    patterns = {"financial": {"totalrevenue": metric_pattern("totalRevenue")},
+                "technical": {"closeprice": metric_pattern("closePrice")}}
+    route = route_evidence(question, {"question": question}, patterns, focused=True)
+    assert route.sources == expected  # () searches every source
+
+
+def test_predicted_task_steers_retrieval_but_never_the_prompt_input():
+    from data import retrieval_input
+    public = inference_input({**sample_example(), "task": "StockPrice"}, expose_task=False)
+    prediction = {"id": "q1", "dataset_version": "v1", "task": "StockPrice", "confidence": 0.9}
+    search, record = retrieval_input(public, prediction, 0.5)
+    assert search["task"] == "StockPrice" and "task" not in public
+    assert record == {"predicted": "StockPrice", "confidence": 0.9, "min_confidence": 0.5, "used": True}
+    unsure, record = retrieval_input(public, {**prediction, "confidence": 0.4}, 0.5)
+    assert unsure is public and record["used"] is False
+    with pytest.raises(ValueError, match="without the task label"):
+        retrieval_input({**public, "task": "StockPrice"}, prediction, 0.5)
+    with pytest.raises(ValueError, match="dataset version"):
+        retrieval_input(public, {**prediction, "dataset_version": "v2"}, 0.5)
+
+
+def test_load_task_predictions_rejects_unknown_types(tmp_path):
+    from data import load_task_predictions
+    path = tmp_path / "predictions.jsonl"
+    write_jsonl(path, [{"id": "q1", "dataset_version": "v1", "task": "NewsEvent", "confidence": 0.8}])
+    assert load_task_predictions(path)["q1"]["task"] == "NewsEvent"
+    write_jsonl(path, [{"id": "q1", "dataset_version": "v1", "task": "Chart", "confidence": 0.8}])
+    with pytest.raises(ValueError, match="Malformed"):
+        load_task_predictions(path)
+
+
+def test_run_routes_retrieval_by_predicted_task(cfg, monkeypatch):
+    import main
+    processed = Path(cfg["paths"]["data"]) / "processed"
+    example = {**sample_example(), "task": "StockPrice", "eligibility": "eligible"}
+    write_jsonl(processed / "examples.jsonl", [example])
+    write_jsonl(processed / "documents.jsonl", [sample_doc()])
+    (Path(cfg["paths"]["models"]) / "qwen.gguf").write_bytes(b"GGUF")
+    monkeypatch.setattr("models.LocalLLM", FakeLLM)
+    monkeypatch.setattr("models.hardware", lambda: {"cuda_available": False})
+    predictions = Path(cfg["paths"]["data"]) / "predictions.jsonl"
+    write_jsonl(predictions, [{"id": "q1", "dataset_version": "v1", "task": "StockPrice", "confidence": 0.95}])
+    cfg["experiments"].update(expose_task_label=False, retrieval_task_predictions=str(predictions))
+    args = SimpleNamespace(model="qwen", system="baseline", command="run", limit=None,
+                           no_cache=False, retry_errors=False)
+    main.run_experiments(cfg, args)
+    row, = read_jsonl(next((Path(cfg["paths"]["artifacts"]) / "results/baseline/qwen").glob("*.jsonl")))
+    assert row["retrieval_task"]["predicted"] == "StockPrice" and row["retrieval_task"]["used"]
+    assert "StockPrice" not in row["final"]["prompt"]
+    assert row["task"] == "StockPrice"  # the evaluation record keeps the benchmark label
+    cfg["experiments"]["expose_task_label"] = True
+    with pytest.raises(ValueError, match="expose_task_label: false"):
+        main.run_experiments(cfg, args)
+    cfg["experiments"]["expose_task_label"] = False
+    write_jsonl(predictions, [{"id": "other", "dataset_version": "v1", "task": "StockPrice", "confidence": 0.95}])
+    with pytest.raises(ValueError, match="no task prediction"):
+        main.run_experiments(cfg, args)
+
+
+def test_generation_cache_seed_replays_only_identical_calls(cfg, monkeypatch, tmp_path):
+    import main
+    calls = []
+
+    class Backend:
+        def create_chat_completion(self, **kwargs):
+            calls.append(kwargs)
+            return {"choices": [{"message": {"content": '{"answer":"5%"}'}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 8, "completion_tokens": 4}}
+    monkeypatch.setattr("models.hardware", lambda: {"cuda_available": False})
+    monkeypatch.setattr("models.resolve_gguf_backend", lambda cfg: {"kind": "python"})
+    monkeypatch.setattr(LocalLLM, "load", lambda self: setattr(self, "model", Backend()))
+    checkpoint = {"path": "/fake/qwen.gguf", "backend": "gguf", "family": "qwen", "identity": "abc"}
+    context = {"id": "q1", "dataset_version": "v1"}
+    earlier = LocalLLM(checkpoint, cfg).generate("Question", seed=542, cache_context=context)
+    assert len(calls) == 1 and calls[0]["seed"] == 542
+    seed_dir = Path(cfg["paths"]["artifacts"]) / "cache/generations"
+    (seed_dir / "partial.json.tmp123").write_text("{}")  # an interrupted write is never linked
+
+    later_cfg = {**cfg, "paths": {**cfg["paths"], "artifacts": str(tmp_path / "later")},
+                 "experiments": {**cfg["experiments"], "generation_cache_seeds": {"qwen": str(seed_dir)}}}
+    assert main.seed_generation_cache(later_cfg, "phi") == 0
+    assert main.seed_generation_cache(later_cfg, "qwen") == 1
+    assert main.seed_generation_cache(later_cfg, "qwen") == 0  # existing entries are kept
+    linked = tmp_path / "later/cache/generations" / f"{earlier['cache_key']}.json"
+    assert linked.is_file() and not (tmp_path / "later/cache/generations/partial.json.tmp123").exists()
+    later = LocalLLM(checkpoint, later_cfg)
+    replayed = later.generate("Question", seed=542, cache_context=context)
+    assert len(calls) == 1 and replayed["cache_hit"] and replayed["cache_key"] == earlier["cache_key"]
+    fresh = later.generate("Another question", seed=542, cache_context=context)
+    assert len(calls) == 2 and not fresh["cache_hit"] and calls[1]["seed"] == 542
+    with pytest.raises(ValueError, match="map model families"):
+        main.seed_generation_cache({**later_cfg, "experiments": {"generation_cache_seeds": [str(seed_dir)]}}, "qwen")

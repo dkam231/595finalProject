@@ -1,0 +1,18 @@
+{
+  "version": "item-flags-v1",
+  "note": "Benchmark-item problems found in the 2026-11-27 pilot audit. Flagged items stay in every headline denominator; reports add a secondary score without them.",
+  "items": {
+    "b118a9c1ef31e1e9a558d685922a4c6a": {
+      "flag": "reference_unsupported_by_corpus",
+      "summary": "Micron 'positive Strategy news' = Yes. Both cited parents are Refinitiv video transcripts (UN Human Rights Council on Ukraine; Summit of the Americas) tagged with six companies. None of the 23 Micron-tagged articles in 2022-02-01..2022-07-13 (1,231 chunks) mentions Micron, MU or $MU in its body."
+    },
+    "96569d78de5c1799c0811e498f2b6f7d": {
+      "flag": "reference_ambiguous",
+      "summary": "Illumina vs Lam Research 'similar trend' on 2022-03-04 = No, justified by comparing absolute highs (333.83 vs 542.015). Both stocks fell open->close and versus the prior close, so 'Yes' is a defensible reading of 'trend'."
+    },
+    "5efe609b781971148ff139135f180201": {
+      "flag": "reference_unreachable",
+      "summary": "Ansys EPS = 28.75 uses counterfactual inputs (gross profit 2.3B, 80M shares) that are absent from the question and the corpus, and a nonstandard formula EPS = gross profit / shares. The cited row is a 288.71 close price that enters no formula. Corpus rows as of the cutoff give 360,317,000 / 87,122,000 = 4.14 (gross-profit convention) or 0.81 (net income)."
+    }
+  }
+}

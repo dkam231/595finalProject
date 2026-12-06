@@ -351,7 +351,46 @@ def prepare_dataset(cfg: dict, download: bool = False) -> dict:
     return report
 
 
-def inference_input(example: dict) -> dict:
-    """Allowlist: gold/reference reasoning never enters generation or retrieval."""
-    return {key: example.get(key) for key in
-            ("id", "question", "task", "company", "companies", "period", "cutoff", "dataset_version")}
+def inference_input(example: dict, *, expose_task: bool = True) -> dict:
+    """Allowlist: gold/reference reasoning never enters generation or retrieval.
+
+    With expose_task=False the benchmark's task label is withheld too, so retrieval routes by the
+    question's wording and the prompt never names the task type.
+    """
+    keys = ("id", "question", "task", "company", "companies", "period", "cutoff", "dataset_version")
+    return {key: example.get(key) for key in keys if expose_task or key != "task"}
+
+
+TASK_TYPES = ("FinancialTable", "StockPrice", "NewsSentiment", "NewsEvent", "MultiPriceTable")
+
+
+def load_task_predictions(path: str | Path) -> dict[str, dict]:
+    """Held-out question-type predictions from scripts/task_classifier, keyed by example id."""
+    predictions = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if row.get("task") not in TASK_TYPES or not 0.0 <= float(row.get("confidence", -1)) <= 1.0:
+            raise ValueError(f"Malformed task prediction in {path}: {line[:200]}")
+        predictions[row["id"]] = row
+    if not predictions:
+        raise ValueError(f"No task predictions in {path}")
+    return predictions
+
+
+def retrieval_input(public: dict, prediction: dict, min_confidence: float) -> tuple[dict, dict]:
+    """Route retrieval by a predicted question type without exposing any type to the prompt.
+
+    Returns the input to search with and a record of the decision. A prediction below
+    min_confidence is ignored, so retrieval falls back to routing by the question's wording.
+    The prompt input (public) is never modified.
+    """
+    if "task" in public:
+        raise ValueError("Predicted-type routing requires an inference input without the task label")
+    if prediction.get("dataset_version") != public.get("dataset_version"):
+        raise ValueError(f"Task prediction for {public.get('id')} is for another dataset version")
+    used = float(prediction["confidence"]) >= min_confidence
+    record = {"predicted": prediction["task"], "confidence": float(prediction["confidence"]),
+              "min_confidence": min_confidence, "used": used}
+    return ({**public, "task": prediction["task"]} if used else public), record

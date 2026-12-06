@@ -22,5 +22,6 @@ export FINANCIAL_SYSTEM=all
 export BASELINE_PYTHON="${BASELINE_PYTHON:-$HOME/.conda/envs/finalProject/bin/python}"
 unset FINANCIAL_CONTEXT_SIZE FINANCIAL_MAX_NEW_TOKENS FINANCIAL_RETRIEVAL_MODE
 
+# Optional RUN_LIMIT=N runs only the first N records (pilots); unset runs every record.
 exec bash "$FINANCIAL_PROJECT/train.sh" --config "$FINANCIAL_PROJECT/config.yaml" \
-    --output "$FULL_RUN_ROOT" --skip-prepare --retry-errors
+    --output "$FULL_RUN_ROOT" --skip-prepare --retry-errors ${RUN_LIMIT:+--limit "$RUN_LIMIT"}

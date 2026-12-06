@@ -6,7 +6,9 @@ For each question of a root Config 1 results file:
   attempt 1   the Config 1 answer, reused unchanged (its generation, tokens and time).
   skipped     no guard when Config 1 has no model answer to check: status not "ok", an answer
               that did not come from the model (answer_source "verified_table"), or a truncated
-              answer (finish_reason "length" or unfinished reasoning). The record is copied as
+              answer (finish_reason "length" or unfinished reasoning); and no guard when retrieval
+              found no evidence (no_evidence): every claim is then unsupported by definition, and a
+              retry would see no more evidence than attempt 1. The record is copied as
               system "guard" with guard.skipped set, so every config keeps the same questions.
   detect      LettuceDetect checks answer + explanation against the evidence as the root prompt
               shows it (each document with its "[id] company=... date=... type=..." header),
@@ -93,6 +95,8 @@ def skip_reason(record: dict) -> str | None:
     parsed = final.get("parsed_answer") or {}
     if final.get("finish_reason") == "length" or parsed.get("parse_status") == "unfinished_reasoning":
         return "truncated_attempt_1"
+    if not record.get("evidence"):
+        return "no_evidence"
     return None
 
 
@@ -185,7 +189,7 @@ def guard_settings(args, detector_model: str, generator=None) -> dict:
     return {"detector": detector_model, "min_confidence": args.min_confidence,
             "max_retries": args.max_retries, "reprompt_version": EXTERNAL_REPROMPT_VERSION,
             "normalize": NORMALIZE_VERSION, "final_policy": FINAL_POLICY,
-            "attempt_1": "reused_from_baseline",
+            "attempt_1": "reused_from_baseline", "skip_no_evidence": True,
             "generator": generator.identity() if generator is not None else None}
 
 

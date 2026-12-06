@@ -109,6 +109,7 @@ def run_tests():
         record("q_trunc", "Truncated", None, None, ev, finish="length", raw="<think>long reasoning without end"),
         record("q_ctx", "Context limit", "999999 USD", "", ev),
         record("q_err", "Failing retry", "888888 USD", "", ev),
+        record("q_noev", "Nothing retrieved", "777777 USD", "", []),
     ]
     path = tmp / "root" / "baseline" / "qwen" / "c0ffee.jsonl"
     path.parent.mkdir(parents=True)
@@ -134,6 +135,8 @@ def run_tests():
     check("excluded: skipped, status kept", g["q_excl"]["skipped"] == "baseline_status_excluded" and out["q_excl"]["status"] == "excluded")
     check("verified_table: skipped", g["q_vt"]["skipped"] == "no_model_answer")
     check("truncated: skipped", g["q_trunc"]["skipped"] == "truncated_attempt_1")
+    check("no evidence: skipped, attempt 1 kept", g["q_noev"]["skipped"] == "no_evidence"
+          and out["q_noev"]["status"] == "ok" and len(out["q_noev"]["generations"]) == 1)
     check("context limit: stops, keeps attempt 1", g["q_ctx"]["stop_reason"] == "context_limit" and g["q_ctx"]["final_attempt"] == 1)
     check("failed retry: error record", out["q_err"]["status"] == "error" and "server crashed" in out["q_err"]["error"])
     check("system is guard, cohort kept", all(r["system"] == "guard" and r["cohort_id"] == "c0ffee" for r in out.values()))
@@ -171,7 +174,8 @@ def run_tests():
 
     # Dry run: detection only.
     stats = run_guard.process_file(path, args_for(tmp, dry_run=True), None, fake_detect, "fake-detector")
-    check("dry run counts", stats["checked"] == 5 and stats["would retry"] == 4 and stats["skipped: truncated_attempt_1"] == 1)
+    check("dry run counts", stats["checked"] == 5 and stats["would retry"] == 4 and stats["skipped: truncated_attempt_1"] == 1
+          and stats["skipped: no_evidence"] == 1)
 
     # The export zip layout (scripts/analysis/export_records.py): records/<family>/C1.jsonl.
     export = tmp / "export"

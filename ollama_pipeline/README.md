@@ -394,8 +394,10 @@ teammate). `run_guard.py` adds Config 2 on top of those results; it never reruns
 1. **Attempt 1** is the root Config 1 answer, reused unchanged (its tokens and time included).
 2. **Skipped** (copied as system `guard` with `guard.skipped` set, so all configs keep the same
    questions): status not `ok`; answers that did not come from the model (`answer_source`
-   `verified_table`); truncated answers (`finish_reason` `length` or unfinished reasoning).
-3. **Detect** as in 5.1 (normalization n1), against the evidence as the root prompt shows it
+   `verified_table`); truncated answers (`finish_reason` `length` or unfinished reasoning); questions
+   where retrieval found no evidence (`no_evidence`: nothing to check the answer against, and a retry
+   would see no more evidence; 163 per model in the final baseline).
+3. **Detect** as in 5.1, with normalization **n2** (n1 plus `$407.3M`-style K/M/B suffixes), against the evidence as the root prompt shows it
    (`[id] company=... date=... type=...` header plus text).
 4. **Retry** if flagged: the root prompt exactly as stored in the record + the previous answer and the
    unsupported spans + one instruction (`prompts.external_reprompt`, **e1**), with the stored system

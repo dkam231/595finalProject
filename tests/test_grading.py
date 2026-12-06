@@ -87,6 +87,15 @@ def test_extractor_repairs_are_visible():
     assert G.extract_final_assertion('{"answer": "Yes"}') == ("Yes", "json")
 
 
+def test_extractor_reads_answer_after_explanation():
+    # experiments.explanation_first puts the answer key after the explanation.
+    text = '{"explanation": "Airbnb P/S 34.32 > Apple 30.77, so Apple is cheaper.", "answer": "Apple", "evidence_ids": []}'
+    assert G.extract_final_assertion(text) == ("Apple", "json")
+    # A broken explanation now comes before the answer; the answer-field repair still finds it.
+    broken = '{"explanation": Apple P/S 30.77 is lower, "answer": "Apple Inc.", "evidence_ids": []}'
+    assert G.extract_final_assertion(broken) == ("Apple Inc.", "answer_field")
+
+
 # ------------------------------------------------------------------------------ deterministic tier
 def test_company_choice_short_answer():
     assert det("PayPal", PAYPAL) == ("match", "entity_choice_match")
@@ -272,3 +281,108 @@ def test_allocation_deadline_exits_75_for_requeue_and_closes_the_judge(tmp_path,
     monkeypatch.setattr(G, "_local_judge", lambda args: DeadlineJudge(""))
     assert G.main(["validate-judge", "--run", str(tmp_path), "--judge-family", "qwen"]) == 75
     assert DeadlineJudge.closed
+
+
+def test_validate_judge_exits_nonzero_when_the_contract_fails(tmp_path, monkeypatch):
+    class LenientJudge(RecordingJudge):
+        def close(self):
+            pass
+
+    lenient = '{"reason": "names a company", "verdict": "match", "reason_code": "entity_choice_match"}'
+    monkeypatch.setattr(G, "_local_judge", lambda args: LenientJudge(lenient))
+    args = ["validate-judge", "--run", str(tmp_path), "--out", str(tmp_path / "g"), "--judge-family", "qwen"]
+    assert G.main(args) == 1
+    saved = json.loads(next((tmp_path / "g" / "judge_contract").glob("*.json")).read_text())
+    assert not saved["passed"] and saved["rubric_version"] == G.RUBRIC_VERSION
+
+
+def test_judge_prompt_asks_for_the_reason_first_and_names_the_wrong_company_rule():
+    prompt = G.judge_prompt(PAYPAL["question"], PAYPAL["gold_answers"], "Nvidia", "FinancialTable",
+                            {"Nvidia": ["NVDA"], "PayPal": ["PYPL"]})
+    assert "is a mismatch (wrong_entity)" in prompt
+    assert G.JUDGE_SYSTEM.index('"reason"') < G.JUDGE_SYSTEM.index('"verdict"')
+    parsed = G.parse_judge_output('{"reason": "Names Nvidia, reference says PayPal", "verdict": "mismatch", '
+                                  '"reason_code": "wrong_entity"}')
+    assert parsed == {"verdict": "mismatch", "reason_code": "wrong_entity",
+                      "reason": "Names Nvidia, reference says PayPal", "valid": True}
+
+
+# ---------------------------------------------------------------------- xVerify second opinion
+class FakeVerifier:
+    identity = {"kind": "xverify", "checkpoint_identity": "fake"}
+
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+
+    def verify(self, question, references, assertion):
+        self.calls.append(assertion)
+        return self.answers.get(assertion), ["raw"]
+
+    def close(self):
+        pass
+
+
+def test_grader_only_codes_never_reach_the_judge_prompt():
+    for code in G.GRADER_ONLY_CODES:
+        assert code not in G.REASON_GUIDE
+    assert {"judges_disagree", "verifier_invalid_output"} <= G.REASON_CODES["needs_review"]
+
+
+def test_verifier_output_is_read_from_its_first_line():
+    assert G.parse_verifier_output("Correct") == "match"
+    assert G.parse_verifier_output(" [Incorrect]\n") == "mismatch"
+    assert G.parse_verifier_output("Correct.\nThe values agree.") == "match"
+    for bad in ("", None, "Partially correct", "I think it is correct"):
+        assert G.parse_verifier_output(bad) is None
+
+
+def test_a_verdict_stands_only_when_judge_and_verifier_agree():
+    match, mismatch = {"verdict": "match", "reason_code": "numeric_equivalent"}, {"verdict": "mismatch",
+                                                                                  "reason_code": "wrong_value"}
+    assert G.combine(match, "match") == ("match", "numeric_equivalent")
+    assert G.combine(mismatch, "mismatch") == ("mismatch", "wrong_value")
+    assert G.combine(match, "mismatch") == ("needs_review", "judges_disagree")
+    assert G.combine(mismatch, "match") == ("needs_review", "judges_disagree")
+    assert G.combine(match, None) == ("needs_review", "verifier_invalid_output")
+    assert G.combine({"verdict": "needs_review", "reason_code": "hedged_or_multiple"}, "match") == \
+        ("needs_review", "hedged_or_multiple")
+
+
+def test_second_opinion_rechecks_only_judge_verdicts():
+    base = {"rubric_version": G.RUBRIC_VERSION, "judge_id": "first", "eligible": True}
+    verdicts = [{**base, "example_id": "paypal", "tier": "deterministic", "verdict": "match",
+                 "reason_code": "entity_choice_match", "assertion": "PayPal", "point": 1},
+                {**base, "example_id": "adobe", "tier": "judge", "verdict": "match",
+                 "reason_code": "zero_change_equivalent", "assertion": "Unchanged", "point": 1},
+                {**base, "example_id": "paypal", "tier": "judge", "verdict": "match",
+                 "reason_code": "entity_choice_match", "assertion": "Nvidia", "point": 1}]
+    verifier = FakeVerifier({"Unchanged": "match", "Nvidia": "mismatch"})
+    out = G.second_opinion(verdicts, {"paypal": PAYPAL, "adobe": ADOBE}, verifier, "combined")
+    assert verifier.calls == ["Unchanged", "Nvidia"]
+    assert [(v["tier"], v["verdict"], v["point"]) for v in out] == [
+        ("deterministic", "match", 1), ("judge", "match", 1), ("judge", "needs_review", None)]
+    assert all(v["judge_id"] == "combined" for v in out)
+    assert out[2]["first_judge"] == {"judge_id": "first", "verdict": "match", "reason_code": "entity_choice_match"}
+
+
+def test_verifier_contract_includes_the_judges_known_misses():
+    expected = {c["assertion"]: c["expect"] for c in G.VERIFIER_CONTRACT}
+    assert expected["Decreased by $2404000"] == "mismatch" and len(G.VERIFIER_CONTRACT) == len(G.JUDGE_CONTRACT) + 3
+    assert G.validate_verifier(FakeVerifier(expected))["passed"]
+    assert not G.validate_verifier(FakeVerifier({a: "match" for a in expected}))["passed"]
+
+
+def test_verify_all_grades_every_answer_and_keeps_the_rule_verdict():
+    examples = {e["id"]: e for e in (PAYPAL, TTWO, ADOBE, AMD_FAST)}
+    records = [G.freeze_record(result('{"answer": "PayPal"}', example=PAYPAL)),
+               G.freeze_record(result('{"answer": "Insufficient evidence"}', example=TTWO)),
+               G.freeze_record(result('{"answer": "unchanged"}', example=ADOBE)),
+               G.freeze_record(result('{"answer": "x"}', finish="length", example=AMD_FAST))]
+    verifier = FakeVerifier({"PayPal": "match", "unchanged": None})
+    out = G.verify_all(records, examples, ALIASES, verifier, "xv")
+    assert verifier.calls == ["PayPal", "unchanged"]
+    assert [(v["tier"], v["verdict"], v["point"]) for v in out] == [
+        ("verifier", "match", 1), ("outcome", "no_answer", 0), ("verifier", "needs_review", None),
+        ("outcome", "no_answer", 0)]
+    assert out[0]["rules"]["verdict"] == "match" and out[2]["rules"] is None
+    assert all(v["judge_id"] == "xv" for v in out)

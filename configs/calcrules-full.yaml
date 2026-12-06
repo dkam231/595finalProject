@@ -1,0 +1,127 @@
+# Source settings for calcrules-full-SjCv7juX. Paths are relative to the project root.
+# The Slurm jobs selected Qwen, Phi and Llama separately. Phi used MODEL_ROOT=../models-phi-instruct.
+# Restore the referenced data, task predictions and pilot caches before reproducing the run.
+project:
+  name: 595finalProject
+  seed: 542
+paths:
+  models: ../models
+  data: artifacts/runs/routing-full-bw4trdi4/data
+  artifacts: artifacts/runs/taskclf-full-4jjdhaa8
+models:
+  enabled:
+  - qwen
+  - phi
+  - llama
+  discovery_depth: 7
+  checkpoints: {}
+  device: cuda
+  require_gpu: true
+  trust_local_code: false
+  chat_template_kwargs:
+    qwen:
+      enable_thinking: false
+  gguf:
+    backend: server
+    server_path: ~/.local/src/llama.cpp-b9148/build/bin/llama-server
+    startup_timeout_s: 300
+    request_timeout_s: 1800
+    n_ctx: 131072
+    n_gpu_layers: -1
+    n_threads: 8
+generation:
+  temperature: 0.0
+  max_new_tokens: 8192
+data:
+  revision: main
+  source: https://github.com/lijunfeng99/FinTMMBench
+  fields:
+    id:
+    - uuid
+    - id
+    - example_id
+    - question_id
+    - qa_id
+    question:
+    - question
+    - query
+    - q
+    answer:
+    - answer
+    - ground_truth
+    - gold_answer
+    - a
+    task:
+    - task
+    - task_type
+    - category
+    - question_type
+    - type
+    company:
+    - company
+    - ticker
+    - symbol
+    - stock
+    - stock_code
+    - company_name
+    period:
+    - period
+    - time
+    - time_period
+    - reporting_period
+    cutoff:
+    - cutoff
+    - as_of
+    - end_date
+    - timestamp
+    - date
+    refs:
+    - evidence_refs
+    - references
+    - reference
+    - source_ids
+    - data_id
+    - data_ids
+  strict_temporal: true
+  max_passage_chars: 2400
+  passage_overlap_chars: 200
+retrieval:
+  top_k: 12
+  mode: bm25
+  embedding_path: null
+  device: cuda
+  candidate_k: 30
+  max_evidence_chars: 12000
+  derived_metrics: true
+  expanded_metric_matching: true
+  quarter_coverage: true
+  period_phrases: true
+  extend_following_cutoff: true
+  financial_as_of: true
+  keep_partial_sources: true
+detectors:
+  hhem_path: null
+  hhem_foundation_path: null
+  device: cuda
+  hhem_threshold: 0.5
+  trust_local_code: false
+experiments:
+  smoke_examples: 10
+  specialist_max_new_tokens: 8192
+  verified_table_answers: false
+  verified_table_findings: false
+  news_yes_no_guidance: false
+  calculation_rules: true
+  force_final_answer: false
+  expose_task_label: false
+  # Retrieval routes by a held-out predicted question type (scripts/task_classifier); prompts never see it.
+  retrieval_task_predictions: artifacts/runs/calcrules-full-SjCv7juX/source/task_classifier/predictions.jsonl
+  retrieval_task_min_confidence: 0.5
+  # Pilot arm A's cached calls (identical prompts and code) replay for its 300 questions; everything else is generated.
+  generation_cache_seeds:
+    qwen: artifacts/runs/calcrules-pilot-60LLbfpF/armA/all-array-326287/qwen/run_0001/cache/generations
+    phi: artifacts/runs/calcrules-pilot-60LLbfpF/armA/all-array-326288/phi/run_0001/cache/generations
+    llama: artifacts/runs/calcrules-pilot-60LLbfpF/armA/all-array-326289/llama/run_0001/cache/generations
+evaluation:
+  bootstrap_samples: 2000
+  numeric_relative_tolerance: 0.01

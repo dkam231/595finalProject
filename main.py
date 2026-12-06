@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -35,8 +37,44 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def seed_generation_cache(cfg: dict, family: str) -> int:
+    """Link an earlier run's cached generations for this model family into this run's cache.
+
+    experiments.generation_cache_seeds maps a family to an earlier run's cache/generations folder.
+    The cache key covers the checkpoint, server build, generation code (models.py and utils.py),
+    settings, prompt and question id, so a linked entry is replayed only for a call identical to one
+    the earlier run made; anything else misses and is generated. Entries already present are kept.
+    Hard links leave the earlier run's files untouched, because cache writes replace files and
+    never modify them in place. Returns the number of entries added.
+    """
+    seeds = cfg.get("experiments", {}).get("generation_cache_seeds") or {}
+    if not isinstance(seeds, dict):
+        raise ValueError("experiments.generation_cache_seeds must map model families to cache folders")
+    if not seeds.get(family):
+        return 0
+    source = Path(seeds[family])
+    if not source.is_dir():
+        raise FileNotFoundError(f"Generation cache seed for {family} not found: {source}")
+    target = Path(cfg["paths"]["artifacts"]) / "cache/generations"
+    target.mkdir(parents=True, exist_ok=True)
+    added = 0
+    with os.scandir(source) as entries:
+        for entry in entries:
+            if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                continue
+            destination = target / entry.name
+            if destination.exists():
+                continue
+            try:
+                os.link(entry.path, destination)
+            except OSError:
+                shutil.copy2(entry.path, destination)
+            added += 1
+    return added
+
+
 def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
-    from data import inference_input
+    from data import inference_input, load_task_predictions, retrieval_input
     from models import LocalLLM, resolve_checkpoint
     from retrieval import Retriever
     from systems import ResearchSystems
@@ -54,6 +92,16 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
         if limit < 1:
             raise ValueError("--limit must be positive")
         examples = examples[:limit]
+    experiments = cfg.get("experiments", {})
+    expose_task = experiments.get("expose_task_label", True)
+    task_predictions, min_task_confidence = None, float(experiments.get("retrieval_task_min_confidence", 0.5))
+    if experiments.get("retrieval_task_predictions"):
+        if expose_task:
+            raise ValueError("retrieval_task_predictions requires experiments.expose_task_label: false")
+        task_predictions = load_task_predictions(experiments["retrieval_task_predictions"])
+        missing = [e["id"] for e in examples if e.get("eligibility") == "eligible" and e["id"] not in task_predictions]
+        if missing:
+            raise ValueError(f"{len(missing)} eligible questions have no task prediction, e.g. {missing[:3]}")
     retriever = Retriever(cfg)
     index = retriever.build()
     families = cfg["models"]["enabled"] if args.model == "all" else [args.model]
@@ -70,6 +118,9 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
             receipts.append(receipt)
             continue
         from models import hardware
+        if not args.no_cache and (added := seed_generation_cache(cfg, family)):
+            print(f"{family}: linked {added} cached generations from an earlier run (exact-key replay only)",
+                  flush=True)
         llm = LocalLLM(checkpoint, cfg, cache=not args.no_cache)
         spec = manifest(cfg, {"checkpoint": checkpoint, "dataset_versions": sorted(
             {e["dataset_version"] for e in examples if e.get("dataset_version")}),
@@ -102,10 +153,15 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
                                   "exclusion_reasons": ex.get("exclusion_reasons", [ex.get("error")])}
                     else:
                         started = time.perf_counter()
-                        public = inference_input(ex)
+                        public = inference_input(ex, expose_task=expose_task)
                         try:
                             retrieval_trace = {}
-                            documents = retriever.search(public["question"], public, trace=retrieval_trace)
+                            # A predicted question type may steer retrieval; the prompt input never carries it.
+                            search_input, task_route = public, None
+                            if task_predictions is not None:
+                                search_input, task_route = retrieval_input(
+                                    public, task_predictions[ex["id"]], min_task_confidence)
+                            documents = retriever.search(public["question"], search_input, trace=retrieval_trace)
                             if cutoff := retrieval_trace.get("extended_cutoff"):
                                 public["cutoff"] = cutoff
                             required_inputs = tuple(retrieval_trace.get("required_inputs", ()))
@@ -117,6 +173,8 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
                             if retrieval_trace:
                                 output["retrieval_trace"] = retrieval_trace
                             output["context_status"] = "available" if documents else "empty"
+                            if task_route is not None:
+                                output["retrieval_task"] = task_route
                             output.update(common)
                         except RunDeadlineReached:
                             raise

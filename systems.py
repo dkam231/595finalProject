@@ -41,6 +41,32 @@ NEWS_YES_NO_GUIDANCE = (
     "favorable sales growth, or a buyback in context. If the evidence establishes neither answer, "
     "say insufficient evidence."
 )
+# experiments.calculation_rules: models refused 64-73% of questions that state values or ask for a ratio,
+# saying question values were "not in the evidence". Standard textbook definitions only.
+CALCULATION_RULES = (
+    "Values stated in the question, such as share counts, stock prices, payouts, or a hypothetical "
+    "figure (if X were Y instead), are given facts: use them directly, and use the question's value "
+    "when it differs from the evidence. Compute a requested figure from its components instead of "
+    "reporting it missing: market capitalization = stock price * outstanding shares; a per-share value "
+    "= company total / outstanding shares; P/E = stock price / earnings per share; P/S = stock price / "
+    "(revenue / shares); P/B = stock price / (shareholders' equity / shares); dividend yield = "
+    "(dividends paid / shares) / stock price * 100%. Show the arithmetic briefly in the explanation."
+)
+_ANSWER_FIRST_KEYS = re.compile(r"keys answer \((a concise final value or statement)\), explanation \(([^)]*)\), ")
+
+
+def explanation_first(system_prompt: str) -> str:
+    """experiments.explanation_first: ask for the explanation key before the answer key.
+
+    In the calc-rules pilot about 10% of answers to "which company" questions named a different company
+    than their own explanation concluded: the model filled in answer before working the numbers out.
+    """
+    rewritten, n = _ANSWER_FIRST_KEYS.subn(
+        r"these keys in this order: explanation (\2, including any calculation), "
+        r"answer (\1 that matches the explanation's conclusion), ", system_prompt)
+    if n != 1:
+        raise ValueError("system prompt no longer lists the answer and explanation keys in the expected form")
+    return rewritten
 
 
 def news_guidance(example: dict) -> str:
@@ -179,12 +205,20 @@ class ResearchSystems:
                                  **settings, seed=self.cfg["project"]["seed"],
                                  cache_context={"id": example["id"], "dataset_version": example["dataset_version"]})
 
+    def system_prompt(self, *, final: bool) -> str:
+        """With no experiment flags set this is exactly SYSTEM_PROMPT, so earlier cache keys still replay."""
+        experiments = self.cfg.get("experiments", {})
+        forced = final and experiments.get("force_final_answer", False)
+        base = FORCED_ANSWER_SYSTEM_PROMPT if forced else SYSTEM_PROMPT
+        if experiments.get("explanation_first", False):
+            base = explanation_first(base)
+        return base + " " + CALCULATION_RULES if experiments.get("calculation_rules", False) else base
+
     def generate_final(self, prompt: str, example: dict) -> dict:
         if self.cfg.get("experiments", {}).get("force_final_answer", False):
             prompt = prompt.replace("\nEVIDENCE\nNo eligible evidence. State insufficient evidence.",
                                     "\nEVIDENCE\nNo eligible evidence was supplied.", 1)
-            return self.generate(prompt, example, system_prompt=FORCED_ANSWER_SYSTEM_PROMPT)
-        return self.generate(prompt, example)
+        return self.generate(prompt, example, system_prompt=self.system_prompt(final=True))
 
     def baseline(self, example: dict, documents: list[dict], missing_inputs: tuple[dict, ...] = (),
                  *, finding: dict | None = None, guidance: str = "") -> dict:
@@ -219,7 +253,8 @@ class ResearchSystems:
                       "\nWork independently. Use the answer field for your best supported candidate answer. "
                       "Return the required JSON with a brief explanation and evidence IDs. "
                       "If your evidence is insufficient, identify what evidence would resolve the question.")
-            generation = self.generate(prompt, example, max_new_tokens=specialist_budget)
+            generation = self.generate(prompt, example, max_new_tokens=specialist_budget,
+                                       system_prompt=self.system_prompt(final=False))
             generations.append(generation)
             specialists.append({"role": role, "status": generation["status"], "consulted": True,
                                 "findings": generation["parsed_answer"], "calculations": calculations,
@@ -261,7 +296,7 @@ class ResearchSystems:
         malformed = not isinstance(ids, list) or any(not isinstance(x, str) for x in ids)
         ids = ids if not malformed else []
         allowed = {d["id"] for d in output["evidence"]}
-        output.update(system=system, example_id=example["id"], task=example["task"],
+        output.update(system=system, example_id=example["id"], task=example.get("task"),
                       dataset_version=example["dataset_version"], inference_input=example,
                       llm_calls=len(generations),
                       physical_llm_calls=sum(not g.get("cache_hit", False) for g in generations),

@@ -415,8 +415,9 @@ python tests/check_alignment.py --baseline-root PATH/results --config PATH/run_c
 python run_guard.py --baseline-root PATH/results --config PATH/run_config.yaml
 ```
 
-- `PATH/results` is the folder holding the root `baseline/<family>/<cohort>.jsonl`; `run_config.yaml` is
-  the config snapshot saved with that Config 1 run.
+- `PATH/results` is the folder holding the root `baseline/<family>/<cohort>.jsonl`, or the unpacked
+  export zip of `scripts/analysis/export_records.py` (`records/<family>/C1.jsonl`; the cohort is read
+  from the records); `run_config.yaml` is the config snapshot saved with that Config 1 run.
 - Needs llama-server and the **same GGUF files** as the Config 1 run (check with SHA256), and the root
   `models.py` / `utils.py` (merged from `main`). `run_guard.py` refuses to run if the config's
   chat-template options (e.g. Qwen thinking) differ from Config 1's.

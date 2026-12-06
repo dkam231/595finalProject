@@ -5,6 +5,7 @@ Each root generation record stores the GGUF path (`checkpoint_path`), the llama-
 (`inference_backend`: path and SHA256 of the executable), the settings and the system prompt.
 This prints them per model, so the cluster setup can be matched to them:
 
+    python cluster/inspect_baseline.py ~/baseline/export     # unpacked export zip (records/<model>/C1.jsonl)
     python cluster/inspect_baseline.py artifacts/runs/calcrules-full-SjCv7juX
     python cluster/inspect_baseline.py path/to/run_0001/results          # one results folder
 
@@ -20,12 +21,12 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from run_guard import read_latest, skip_reason  # noqa: E402
+from run_guard import baseline_files as guard_files, read_latest, skip_reason  # noqa: E402
 
 
 def baseline_files(root: Path) -> list[Path]:
-    files = sorted(root.glob("all-array-*/*/run_0001/results/baseline/*/*.jsonl"))
-    return files or sorted(root.glob("baseline/*/*.jsonl")) or sorted(root.glob("**/baseline/*/*.jsonl"))
+    return (guard_files(root) or sorted(root.glob("all-array-*/*/run_0001/results/baseline/*/*.jsonl"))
+            or sorted(root.glob("**/baseline/*/*.jsonl")))
 
 
 def short(value) -> str:
@@ -59,7 +60,7 @@ def main(argv=None) -> None:
     args = parser.parse_args(argv)
     files = baseline_files(Path(args.root).expanduser())
     if not files:
-        raise SystemExit(f"No baseline/<family>/*.jsonl under {args.root}")
+        raise SystemExit(f"No baseline/<family>/*.jsonl or records/<family>/C1.jsonl under {args.root}")
     for path in files:
         s = summarize(path)
         print(f"\n== {s.pop('file')}  ({s.pop('records')} questions)")

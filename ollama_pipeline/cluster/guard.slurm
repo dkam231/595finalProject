@@ -17,17 +17,18 @@
 # baseline+guard (Config 2) on the A40: one array task per model (0 qwen, 1 phi, 2 llama).
 # Submit from the ollama_pipeline folder (see cluster/README.md):
 #     mkdir -p cluster/logs
-#     sbatch --export=ALL,MODE=dry-run,RUN_ROOT=<final run folder> cluster/guard.slurm
-#     sbatch --export=ALL,MODE=align,RUN_ROOT=...,CLUSTER_CONFIG=... --time=01:00:00 cluster/guard.slurm
-#     sbatch --export=ALL,MODE=full,RUN_ROOT=...,CLUSTER_CONFIG=... cluster/guard.slurm
+#     sbatch --export=ALL,MODE=dry-run,BASELINE_ROOT=<unpacked export> cluster/guard.slurm
+#     sbatch --export=ALL,MODE=align,BASELINE_ROOT=...,CLUSTER_CONFIG=... --time=01:00:00 cluster/guard.slurm
+#     sbatch --export=ALL,MODE=full,BASELINE_ROOT=...,CLUSTER_CONFIG=... cluster/guard.slurm
 # One model only: add --array=1 (phi). A rerun of MODE=full resumes where it stopped.
 #
 # MODE            dry-run (detection only, no llama-server) | align (regenerate N baseline
 #                 answers and compare) | full (Config 2). Default: full.
 # RUN_ROOT        the final run folder, e.g. artifacts/runs/calcrules-full-SjCv7juX: each model's
 #                 results are found at all-array-*/<family>/run_0001/results.
-# BASELINE_ROOT   instead of RUN_ROOT: a results folder holding baseline/<family>/<cohort>.jsonl;
-#                 {family} in it is replaced by the task's model (qwen, phi, llama).
+# BASELINE_ROOT   instead of RUN_ROOT: the unpacked export zip (records/<family>/C1.jsonl), or a
+#                 results folder holding baseline/<family>/<cohort>.jsonl; {family} in it is
+#                 replaced by the task's model (qwen, phi, llama).
 # CLUSTER_CONFIG  config written by cluster/cluster_config.py (align and full).
 # OUT_DIR         default outputs/external.   LIMIT  first N questions (dry-run, full).
 # N               questions per model for align (default 10).
@@ -52,7 +53,8 @@ fi
 BASELINE_ROOT="${BASELINE_ROOT//\{family\}/$family}"
 [[ -f run_guard.py ]] || { echo "Submit from the ollama_pipeline folder." >&2; exit 2; }
 [[ -x "$GUARD_PYTHON" ]] || { echo "Missing Python: $GUARD_PYTHON (run cluster/setup_env.sh)" >&2; exit 2; }
-[[ -d "$BASELINE_ROOT/baseline/$family" ]] || { echo "No baseline/$family under $BASELINE_ROOT" >&2; exit 2; }
+[[ -d "$BASELINE_ROOT/baseline/$family" || -f "$BASELINE_ROOT/records/$family/C1.jsonl" ]] ||
+    { echo "No baseline/$family/ or records/$family/C1.jsonl under $BASELINE_ROOT" >&2; exit 2; }
 if [[ "$MODE" != dry-run ]]; then
     : "${CLUSTER_CONFIG:?Set CLUSTER_CONFIG (cluster/cluster_config.py writes it).}"
     [[ -f "$CLUSTER_CONFIG" ]] || { echo "Missing config: $CLUSTER_CONFIG" >&2; exit 2; }

@@ -21,7 +21,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from run_guard import DEFAULT_OUT_DIR, check_template, read_latest, skip_reason   # noqa: E402
+from run_guard import (DEFAULT_OUT_DIR, baseline_files, check_template, file_identity,   # noqa: E402
+                       read_latest, skip_reason)
 
 
 def compare(records: list[dict], generator, n: int) -> tuple[list[dict], Counter]:
@@ -55,23 +56,26 @@ def main(argv=None) -> None:
     args = parser.parse_args(argv)
 
     from team_llm import TeamGenerator
-    files = sorted(Path(args.baseline_root, "baseline").glob("*/*.jsonl"))
-    for path in [f for f in files if not args.models or f.parent.name in args.models]:
+    files = baseline_files(args.baseline_root, args.models)
+    if not files:
+        raise SystemExit(f"No Config 1 files under {args.baseline_root}")
+    for path in files:
+        family, cohort = file_identity(path)
         records = read_latest(path)
-        generator = TeamGenerator(args.config, path.parent.name)
+        generator = TeamGenerator(args.config, family)
         try:
             check_template(records, generator)
             rows, stats = compare(records, generator, args.n)
         finally:
             generator.close()
-        out = Path(args.out_dir) / "alignment" / path.parent.name / f"{path.stem}.jsonl"
+        out = Path(args.out_dir) / "alignment" / family / f"{cohort}.jsonl"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
         for r in rows:
             mark = "same" if r["same_text"] else ("same answer" if r["same_answer"] else "DIFFERENT")
             print(f"  {r['example_id'][:12]} {str(r['task']):16s} {mark:11s} saved={r['saved_answer'][:40]!r} new={r['new_answer'][:40]!r}")
         n = max(stats["n"], 1)
-        print(f"{path.parent.name}/{path.stem}: identical text {stats['same_text']}/{stats['n']}, "
+        print(f"{family}/{cohort}: identical text {stats['same_text']}/{stats['n']}, "
               f"identical answer {stats['same_answer']}/{stats['n']}, same finish {stats['same_finish']}/{stats['n']} "
               f"({100 * stats['same_answer'] / n:.0f}% same answer) -> {out}")
 

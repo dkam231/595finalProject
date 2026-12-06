@@ -173,6 +173,30 @@ def run_tests():
     stats = run_guard.process_file(path, args_for(tmp, dry_run=True), None, fake_detect, "fake-detector")
     check("dry run counts", stats["checked"] == 5 and stats["would retry"] == 4 and stats["skipped: truncated_attempt_1"] == 1)
 
+    # The export zip layout (scripts/analysis/export_records.py): records/<family>/C1.jsonl.
+    export = tmp / "export"
+    c1 = export / "records" / "qwen" / "C1.jsonl"
+    c1.parent.mkdir(parents=True)
+    c1.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    (export / "records" / "qwen" / "C3.jsonl").write_text("", encoding="utf-8")   # C3 is never read
+    found = run_guard.baseline_files(export)
+    check("export layout: only C1 found", found == [c1])
+    check("export layout: cohort from the records", run_guard.file_identity(c1) == ("qwen", "c0ffee"))
+    check("export layout: --models filter", run_guard.baseline_files(export, ["phi"]) == [])
+    run_guard.process_file(c1, args_for(tmp, baseline_root=str(export), out_dir=str(tmp / "out3")),
+                           FakeGenerator(replies), fake_detect, "fake-detector")
+    check("export layout: output named by cohort",
+          len(run_guard.read_latest(tmp / "out3" / "guard" / "qwen" / "c0ffee.jsonl")) == len(records))
+    mixed = export / "records" / "phi" / "C1.jsonl"
+    mixed.parent.mkdir(parents=True)
+    mixed.write_text(json.dumps({**records[0], "cohort_id": "a"}) + "\n"
+                     + json.dumps({**records[1], "cohort_id": "b"}) + "\n", encoding="utf-8")
+    try:
+        run_guard.file_identity(mixed)
+        check("export layout: two cohorts refused", False)
+    except SystemExit:
+        check("export layout: two cohorts refused", True)
+
     width = max(len(n) for n, _ in checks)
     for name, ok in checks:
         print(f"{'OK ' if ok else 'BAD'} {name:{width}}")

@@ -17,7 +17,18 @@ JOBS="${JOBS:-8}"
 
 for m in $CUDA_MODULE $BUILD_MODULES; do module load "$m"; done
 command -v nvcc >/dev/null || { echo "nvcc not found; check CUDA_MODULE." >&2; exit 2; }
+# CUDA 12.8 accepts gcc 14 at most; the default gcc module can be newer.
+gcc_major="$(gcc -dumpversion | cut -d. -f1)"
+if (( gcc_major > 14 )); then
+    echo "gcc $(gcc -dumpversion) is too new for nvcc $(nvcc --version | grep -o 'release [0-9.]*')." >&2
+    echo "Pick gcc 14 or older from 'module avail gcc', e.g. BUILD_MODULES=\"gcc/13.2.0 cmake\" bash $0" >&2
+    exit 2
+fi
 
+# A failed configure leaves its compiler choice cached; start that build folder over.
+if [[ -f "$SRC/$BUILD/CMakeCache.txt" && ! -x "$SRC/$BUILD/bin/llama-server" ]]; then
+    rm -rf -- "$SRC/$BUILD"
+fi
 if [[ ! -d "$SRC" ]]; then
     git clone --depth 1 --branch "$TAG" https://github.com/ggml-org/llama.cpp "$SRC"
 fi

@@ -55,6 +55,7 @@ Open questions and findings that need team decisions are collected in [`DISCUSSI
     ├── run_guard_oracle.py        # Config 2 on our oracle Config 1 (Ollama, gold evidence)
     ├── run_guard.py               # Config 2 on the root pipeline's Config 1 (section 5.2)
     ├── team_llm.py                # the root code's LocalLLM (llama-server) for run_guard.py retries
+    ├── cluster/                   # run_guard.py on Great Lakes (A40): setup, Slurm job (cluster/README.md)
     ├── tests/                     # checks (section 10)
     │   ├── check_ctx.py           #   num_ctx: Ollama truncation and GPU placement per model
     │   ├── check_truncation.py    #   which end of a too-long prompt Ollama drops
@@ -423,6 +424,8 @@ python run_guard.py --baseline-root PATH/results --config PATH/run_config.yaml
   Config 1 answers should be identical. Only then are retries comparable to Config 1.
 - The root `evaluation.py` and `grading.py` currently read only `baseline` and `multiagent`; they need
   `guard` added to read these results.
+- **On Great Lakes:** `cluster/README.md` has the environment setup, the llama-server build, the GGUF
+  download with SHA256 check and `cluster/guard.slurm` (one A40 job per model).
 
 ---
 

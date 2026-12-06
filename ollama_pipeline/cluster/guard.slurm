@@ -1,0 +1,87 @@
+#!/bin/bash -l
+#SBATCH --job-name=595-guard
+#SBATCH --account=cse595f26_class
+#SBATCH --partition=spgpu
+#SBATCH --qos=class
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=32G
+#SBATCH --gres=gpu:1
+#SBATCH --time=08:00:00
+#SBATCH --array=0-2
+#SBATCH --open-mode=append
+#SBATCH --output=cluster/logs/%x-%A_%a.out
+#SBATCH --error=cluster/logs/%x-%A_%a.err
+
+# baseline+guard (Config 2) on the A40: one array task per model (0 qwen, 1 phi, 2 llama).
+# Submit from the ollama_pipeline folder (see cluster/README.md):
+#     mkdir -p cluster/logs
+#     sbatch --export=ALL,MODE=dry-run,RUN_ROOT=<final run folder> cluster/guard.slurm
+#     sbatch --export=ALL,MODE=align,RUN_ROOT=...,CLUSTER_CONFIG=... --time=01:00:00 cluster/guard.slurm
+#     sbatch --export=ALL,MODE=full,RUN_ROOT=...,CLUSTER_CONFIG=... cluster/guard.slurm
+# One model only: add --array=1 (phi). A rerun of MODE=full resumes where it stopped.
+#
+# MODE            dry-run (detection only, no llama-server) | align (regenerate N baseline
+#                 answers and compare) | full (Config 2). Default: full.
+# RUN_ROOT        the final run folder, e.g. artifacts/runs/calcrules-full-SjCv7juX: each model's
+#                 results are found at all-array-*/<family>/run_0001/results.
+# BASELINE_ROOT   instead of RUN_ROOT: a results folder holding baseline/<family>/<cohort>.jsonl;
+#                 {family} in it is replaced by the task's model (qwen, phi, llama).
+# CLUSTER_CONFIG  config written by cluster/cluster_config.py (align and full).
+# OUT_DIR         default outputs/external.   LIMIT  first N questions (dry-run, full).
+# N               questions per model for align (default 10).
+# GUARD_PYTHON    default ~/venvs/guard595/bin/python.   CUDA_MODULE  default cuda/12.8.2.
+set -euo pipefail
+
+MODE="${MODE:-full}"
+families=(qwen phi llama)
+family="${FAMILY:-${families[${SLURM_ARRAY_TASK_ID:-0}]}}"
+OUT_DIR="${OUT_DIR:-outputs/external}"
+GUARD_PYTHON="${GUARD_PYTHON:-$HOME/venvs/guard595/bin/python}"
+CUDA_MODULE="${CUDA_MODULE-cuda/12.8.2}"
+cd -- "${SLURM_SUBMIT_DIR:-$PWD}"
+if [[ -n "${RUN_ROOT:-}" ]]; then
+    shopt -s nullglob
+    found=("$RUN_ROOT"/all-array-*/"$family"/run_0001/results)
+    shopt -u nullglob
+    (( ${#found[@]} == 1 )) || { echo "Expected one $RUN_ROOT/all-array-*/$family/run_0001/results, found ${#found[@]}" >&2; exit 2; }
+    BASELINE_ROOT="${found[0]}"
+fi
+: "${BASELINE_ROOT:?Set RUN_ROOT (or BASELINE_ROOT) to the baseline run.}"
+BASELINE_ROOT="${BASELINE_ROOT//\{family\}/$family}"
+[[ -f run_guard.py ]] || { echo "Submit from the ollama_pipeline folder." >&2; exit 2; }
+[[ -x "$GUARD_PYTHON" ]] || { echo "Missing Python: $GUARD_PYTHON (run cluster/setup_env.sh)" >&2; exit 2; }
+[[ -d "$BASELINE_ROOT/baseline/$family" ]] || { echo "No baseline/$family under $BASELINE_ROOT" >&2; exit 2; }
+if [[ "$MODE" != dry-run ]]; then
+    : "${CLUSTER_CONFIG:?Set CLUSTER_CONFIG (cluster/cluster_config.py writes it).}"
+    [[ -f "$CLUSTER_CONFIG" ]] || { echo "Missing config: $CLUSTER_CONFIG" >&2; exit 2; }
+    unset LLAMA_SERVER        # the server comes from CLUSTER_CONFIG, not the login environment
+fi
+
+[[ -n "$CUDA_MODULE" ]] && module load "$CUDA_MODULE"
+export PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+
+echo "== $(date -Is) job ${SLURM_JOB_ID:-local} task ${SLURM_ARRAY_TASK_ID:-} mode=$MODE family=$family"
+echo "baseline: $BASELINE_ROOT"
+nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+"$GUARD_PYTHON" --version
+git log -1 --oneline 2>/dev/null || true
+
+limit=()
+[[ -n "${LIMIT:-}" ]] && limit=(--limit "$LIMIT")
+case "$MODE" in
+    dry-run)
+        "$GUARD_PYTHON" run_guard.py --baseline-root "$BASELINE_ROOT" --models "$family" \
+            --out-dir "$OUT_DIR" --dry-run "${limit[@]}" ;;
+    align)
+        "$GUARD_PYTHON" tests/check_alignment.py --baseline-root "$BASELINE_ROOT" \
+            --config "$CLUSTER_CONFIG" --models "$family" --n "${N:-10}" --out-dir "$OUT_DIR" ;;
+    full)
+        "$GUARD_PYTHON" run_guard.py --baseline-root "$BASELINE_ROOT" --config "$CLUSTER_CONFIG" \
+            --models "$family" --out-dir "$OUT_DIR" "${limit[@]}" ;;
+    *)
+        echo "MODE must be dry-run, align or full (got $MODE)" >&2; exit 2 ;;
+esac
+echo "== $(date -Is) done"

@@ -1,0 +1,30 @@
+#!/bin/bash -l
+# Build llama-server at the baseline's llama.cpp version for the A40 (spgpu).
+#     bash cluster/build_llama_server.sh
+# The baseline run used b9148 (`llama-server --version` → 9148 (42532afff)).
+# MATCH THE BASELINE BUILD: set CUDA_ARCHS and EXTRA_CMAKE_FLAGS to the flags it was built with.
+# Overrides: TAG, SRC, BUILD, CUDA_ARCHS, CUDA_MODULE, BUILD_MODULES, EXTRA_CMAKE_FLAGS, JOBS.
+set -euo pipefail
+
+TAG="${TAG:-b9148}"
+SRC="${SRC:-$HOME/.local/src/llama.cpp-$TAG}"
+BUILD="${BUILD:-build-a40}"
+CUDA_ARCHS="${CUDA_ARCHS:-86}"                        # A40 = compute capability 8.6
+CUDA_MODULE="${CUDA_MODULE-cuda/12.8.2}"              # same module the baseline loads
+BUILD_MODULES="${BUILD_MODULES-gcc cmake}"
+EXTRA_CMAKE_FLAGS="${EXTRA_CMAKE_FLAGS:-}"
+JOBS="${JOBS:-8}"
+
+for m in $CUDA_MODULE $BUILD_MODULES; do module load "$m"; done
+command -v nvcc >/dev/null || { echo "nvcc not found; check CUDA_MODULE." >&2; exit 2; }
+
+if [[ ! -d "$SRC" ]]; then
+    git clone --depth 1 --branch "$TAG" https://github.com/ggml-org/llama.cpp "$SRC"
+fi
+# shellcheck disable=SC2086
+cmake -S "$SRC" -B "$SRC/$BUILD" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
+      -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS" -DLLAMA_BUILD_TESTS=OFF $EXTRA_CMAKE_FLAGS
+cmake --build "$SRC/$BUILD" --target llama-server -j "$JOBS"
+
+"$SRC/$BUILD/bin/llama-server" --version
+echo "llama-server: $SRC/$BUILD/bin/llama-server"

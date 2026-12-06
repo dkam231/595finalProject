@@ -31,11 +31,14 @@ def main():
     parser.add_argument("--predictions", type=Path, required=True)
     parser.add_argument("--mode", choices=("none", "predicted", "label"), required=True)
     parser.add_argument("--min-confidence", type=float, default=0.5)
+    parser.add_argument("--metric-bundles", action="store_true", help="Enable optional financial metric bundles")
     parser.add_argument("--reference", type=Path, help="C1 results JSONL made with the same routing")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
     cfg = copy.deepcopy(load_config(args.config))
+    if args.metric_bundles:
+        cfg["retrieval"]["metric_bundles"] = True
     out = args.out / args.mode
     out.mkdir(parents=True, exist_ok=True)
     cfg["paths"]["artifacts"] = str(out / "artifacts")

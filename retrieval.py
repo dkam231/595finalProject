@@ -443,6 +443,9 @@ class Retriever:
         public = {name: example.get(name) for name in ("company", "companies", "task", "period", "cutoff")}
         version = BM25_ROUTING_VERSION if focused else ROUTING_VERSION
         options = {key: settings.get(key, True) for key in ROUTING_FLAGS} if focused else {}
+        if focused and settings.get("metric_bundles", False):
+            # Off by default and absent from the cache key when off, so earlier retrieval caches still apply.
+            options["metric_bundles"] = True
         key = stable_hash([self.identity, version, query, public, top_k, source_type,
                            self.financial_as_of, self.keep_partial_sources, options] if focused else
                           [self.identity, version, query, public, top_k, source_type])
@@ -493,6 +496,17 @@ class Retriever:
         results, covered, selected_sources = [], set(), set()
         used_chars = 0
         required = plan.required_slots(companies) if focused else set()
+        # retrieval.metric_bundles: optional slots, filled after the required ones and never reported as gaps.
+        first_tier, second_tier = plan.optional_slots(companies) if focused else (set(), set())
+        wanted = required | first_tier | second_tier
+        primary = plan.primary_metrics() if plan.bundles else {}
+
+        def in_range_primary(item) -> bool:
+            """A requested line inside the question's date range: packed before second-tier lines, which would
+            otherwise displace the in-between periods of a range question."""
+            fields = self._fields[item.index]
+            return bool(plan.span and fields.metrics & primary.get(fields.source, set())
+                        and plan.span.includes(fields.evidence_date))
         required_sources = {slot[1] for slot in required if slot[0] == "metric_slot"}
         selected_ids = {}
         if focused:
@@ -506,7 +520,7 @@ class Retriever:
             best_by_slot = {}
             parents_by_slot = defaultdict(set)
             for item in candidates:
-                for slot in item.coverage & required:
+                for slot in item.coverage & wanted:
                     doc = self.documents[item.index]
                     parents_by_slot[slot].add(doc.get("parent_id", doc["id"]))
                     previous = best_by_slot.get(slot)
@@ -515,7 +529,13 @@ class Retriever:
             if self.keep_partial_sources:
                 required_sources -= {slot[1] for slot in required - best_by_slot.keys() if slot[0] == "metric_slot"}
             candidates = self._shortlist(candidates, candidate_k)
-            reserved = [best_by_slot[slot] for slot in sorted(best_by_slot)]
+            # Required slots first, so optional ones can never push a required row out of the shortlist. With
+            # metric_bundles, requested lines inside the question's range come before the second tier.
+            in_range = sorted((item for item in candidates if in_range_primary(item)), key=lambda item: item.rank,
+                              reverse=True)
+            reserved = [*(best_by_slot[slot] for tier in (required, first_tier)
+                          for slot in sorted(tier & best_by_slot.keys())),
+                        *in_range, *(best_by_slot[slot] for slot in sorted(second_tier & best_by_slot.keys()))]
             candidates = list(dict.fromkeys([*reserved, *candidates]))[:candidate_k]
             excerpts = {item.index: focused_document(self.documents[item.index], plan, ranked_query, names)
                         for item in candidates}
@@ -526,11 +546,13 @@ class Retriever:
                          not in selected_sources and (not focused or used_chars + sizes[candidate.index]
                                                       + (2 if results else 0) <= max_chars)
                          and (self._fields[candidate.index].source not in required_sources or
-                              bool(candidate.coverage & (required - covered)))]
+                              bool(candidate.coverage & (wanted - covered)))]
             if not remaining:
                 break
             best = max(remaining, key=lambda item: (
                 len(item.coverage & (required - covered)),
+                len(item.coverage & (first_tier - covered)), in_range_primary(item),
+                len(item.coverage & (second_tier - covered)),
                 # Keep one slot for each requested source before filling in other evidence.
                 len(plan.sources) > 1 and ("source", self._fields[item.index].source) not in covered,
                 item.metric_fit, focused and sum(key[0] == "metric_slot" for key in item.coverage - covered),
@@ -540,14 +562,13 @@ class Retriever:
             selected_sources.add(doc.get("parent_id", doc["id"]))
             covered.update(best.coverage)
             if focused:
-                for slot in best.coverage & required:
+                for slot in best.coverage & wanted:
                     selected_ids.setdefault(slot, doc["id"])
                 used_chars += sizes[best.index] + (2 if results else 0)
             results.append({**doc, "score": best.score})
         saved = results
         if focused:
-            inputs = []
-            for slot in sorted(required):
+            def describe(slot):
                 if slot[0] == "news_slot":
                     item = {"source": "sentiment", "company": company_names.get(slot[1], slot[1]),
                             "metric": "company news passage",
@@ -564,12 +585,17 @@ class Retriever:
                                   "packing" if slot in best_by_slot else "no_matching_candidate")
                 item["evidence_id"] = selected_ids.get(slot)
                 item["matching_parents"] = len(parents_by_slot[slot])
-                inputs.append(item)
+                return item
+
             diagnostics = {"eligible_chunks": len(indices), "evidence_chars": used_chars,
-                           "required_inputs": inputs,
+                           "required_inputs": [describe(slot) for slot in sorted(required)],
                            "candidates": [{"id": self.documents[item.index]["id"],
                                            "parent_id": self.documents[item.index].get("parent_id", self.documents[item.index]["id"]),
                                            "score": item.score} for item in candidates]}
+            if plan.bundles:
+                diagnostics["optional_inputs"] = [{**describe(slot), "tier": tier}
+                                                  for tier, slots in ((1, first_tier), (2, second_tier))
+                                                  for slot in sorted(slots)]
             if plan.following_cutoff and cutoff != public["cutoff"]:
                 diagnostics["extended_cutoff"] = cutoff
             if trace is not None:

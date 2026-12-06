@@ -92,6 +92,32 @@ _DERIVED_FINANCIAL_INPUTS = (
     (r"\b(?:leverage|(?:rely|relies|reliance|reliant) on debt)\b",
      ("shortlongtermdebttotal", "shorttermdebt", "longtermdebt", "totalshareholderequity")),
 )
+# retrieval.metric_bundles: lines read together with the requested ones. A ratio or margin needs its
+# neighbours on the same statement, and a question naming one debt line usually needs the others. Each entry
+# is (lines that trigger it, lines it adds). The added lines are optional: packed after the required evidence
+# when the passage and character budgets allow, and never reported to the model as missing.
+_INCOME_LINES = frozenset({"totalrevenue", "costofrevenue", "grossprofit", "operatingincome", "netincome"})
+_LIQUIDITY_LINES = frozenset({"totalcurrentassets", "totalcurrentliabilities",
+                              "cashandcashequivalentsatcarryingvalue", "inventory"})
+_DEBT_LINES = frozenset({"shortlongtermdebttotal", "shorttermdebt", "longtermdebt", "longtermdebtnoncurrent"})
+_DIVIDEND_LINES = frozenset({"dividendpayout", "dividendpayoutcommonstock"})
+_STATEMENT_BUNDLES = (
+    (_INCOME_LINES - {"totalrevenue"}, _INCOME_LINES),
+    (_LIQUIDITY_LINES, _LIQUIDITY_LINES),
+    (_DEBT_LINES, _DEBT_LINES | {"totalshareholderequity"}),
+    (_DIVIDEND_LINES, _DIVIDEND_LINES),
+)
+# Concepts a question can name without naming a line: (pattern, family, lines). A concept is used only when
+# no line of its family was requested, so "gross profit" does not also pull in net income as a concept.
+_CONCEPT_INPUTS = (
+    (r"\bliquidity\b|\bshort[- ]term (?:liabilities|obligations)\b|\b(?:quick|cash)(?: cash)? ratios?\b|\brepay",
+     _LIQUIDITY_LINES, _LIQUIDITY_LINES),
+    (r"\b(?:debts?|borrowings?|leverage[ds]?|solvency|solvent)\b",
+     _DEBT_LINES | {"currentdebt", "currentlongtermdebt"}, _DEBT_LINES),
+    (r"\b(?:total |shareholders?[’']? |stockholders?[’']? )?equity\b", frozenset({"totalshareholderequity"}),
+     frozenset({"totalshareholderequity"})),
+    (r"\bprofit(?:s|ability)?\b|\bearnings\b", _INCOME_LINES, frozenset({"netincome"})),
+)
 _SHARE_COUNT = re.compile(r"(?<![\w.])\d[\d,]*(?:\.\d+)?(?:\s+(?:thousand|million|billion))?"
                           r"\s+(?:outstanding\s+shares|shares(?:\s+outstanding)?)\b", re.I)
 _CONTINUED_SHARE_COUNT = re.compile(r"\band\s+[\w.'’& -]+?\s+(?:has|have|with)\s+\d[\d,]*(?:\.\d+)?"
@@ -120,6 +146,16 @@ class EvidenceRoute:
     related_financial: frozenset[str] = frozenset()
     expanded_quarters: bool = False
     following_cutoff: str | None = None
+    # retrieval.metric_bundles: financial lines named by a concept (first tier) and the lines read with the
+    # requested ones (second tier). Both are in metrics["financial"] so their rows are candidates, but neither
+    # makes a required slot.
+    bundles: bool = False
+    concept_financial: frozenset[str] = frozenset()
+    bundle_financial: frozenset[str] = frozenset()
+
+    @property
+    def optional_financial(self) -> frozenset[str]:
+        return self.related_financial | self.concept_financial | self.bundle_financial
 
     def financial_snapshot(self, period: Period) -> bool:
         return self.as_of or period.start == period.end
@@ -128,6 +164,16 @@ class EvidenceRoute:
         if index == -1 and self.prior_close:
             return self.prior_close
         return self.periods[index]
+
+    def _slots(self, companies: set[str], metrics: dict[str, set[str]]) -> set[tuple]:
+        return {("metric_slot", source, company, i, metric)
+                for source in self.sources for metric in metrics.get(source, ())
+                for company in companies for i, period in enumerate(self.periods)
+                if source == "financial" or (period.start == period.end and not self.as_of and not self.span)}
+
+    def primary_metrics(self) -> dict[str, set[str]]:
+        """The requested lines, without the related, concept and bundle ones."""
+        return {source: set(names) - self.optional_financial for source, names in self.metrics.items()}
 
     def required_slots(self, companies: set[str]) -> set[tuple]:
         """Use explicit periods only where the entity-to-period pairing is clear."""
@@ -138,14 +184,25 @@ class EvidenceRoute:
         if not self.periods or (not self.expanded_quarters and
                                 (len(self.periods) > 2 or (len(companies) > 1 and len(self.periods) > 1))):
             return set()
-        slots = {("metric_slot", source, company, i, metric)
-                 for source in self.sources for metric in self.metrics.get(source, ())
-                 for company in companies for i, period in enumerate(self.periods)
-                 if metric not in self.related_financial
-                 if source == "financial" or (period.start == period.end and not self.as_of and not self.span)}
+        slots = self._slots(companies, self.primary_metrics())
         if self.prior_close:
             slots.update(("metric_slot", "technical", company, -1, "closeprice") for company in companies)
         return slots
+
+    def optional_slots(self, companies: set[str]) -> tuple[set[tuple], set[tuple]]:
+        """retrieval.metric_bundles: slots to fill after the required ones, in two tiers.
+
+        The first tier holds lines named by a concept, and every company-period pairing of the requested
+        lines when there are too many companies or periods to require them. The second tier holds the lines
+        read together with the requested ones. Optional slots are never reported to the model as missing.
+        """
+        if not self.bundles or not companies or not self.periods or self.sources == ("sentiment",):
+            return set(), set()
+        required = self.required_slots(companies)
+        first = set() if required else self._slots(companies, self.primary_metrics())
+        first |= self._slots(companies, {"financial": self.concept_financial})
+        second = self._slots(companies, {"financial": self.bundle_financial})
+        return first - required, second - required - first
 
 
 def verified_operation(question: str, task: str) -> tuple[str, tuple[str, ...]] | None:
@@ -349,8 +406,28 @@ def route_evidence(query: str, example: dict, patterns: dict[str, dict[str, re.P
     if (focused and "technical" in sources and metrics["technical"] == {"closeprice"}
             and not re.search(r"\bclos(?:e|ing)\b", query, re.I)):
         metrics["technical"].update(("openprice", "highprice", "lowprice"))
+    bundles = bool(options.get("metric_bundles")) and "financial" in sources
+    concept, bundle = _metric_bundles(query, metrics["financial"], set(patterns.get("financial", ()))) if bundles else (
+        set(), set())
+    metrics["financial"].update(concept | bundle)
     return EvidenceRoute(sources, periods, span, len(periods) == 1 and bool(re.search(r"\bas (?:of|at)\b", query, re.I)),
-                         interval, metrics, prior_close, frozenset(related), expanded_quarters, later)
+                         interval, metrics, prior_close, frozenset(related), expanded_quarters, later,
+                         bundles=bundles, concept_financial=frozenset(concept), bundle_financial=frozenset(bundle))
+
+
+def _metric_bundles(query: str, requested: set[str], known: set[str]) -> tuple[set[str], set[str]]:
+    """Lines named by a concept, then lines read with the requested ones; only lines the corpus has."""
+    concept = set()
+    for pattern, family, lines in _CONCEPT_INPUTS:
+        if not requested & family and re.search(pattern, query, re.I):
+            concept.update(lines)
+    concept = (concept & known) - requested
+    asked = requested | concept
+    bundle = set()
+    for trigger, lines in _STATEMENT_BUNDLES:
+        if asked & trigger:
+            bundle.update(lines)
+    return concept, (bundle & known) - asked
 
 
 def ranking_query(query: str, route: EvidenceRoute) -> str:

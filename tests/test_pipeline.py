@@ -1005,6 +1005,111 @@ def test_bm25_keeps_extra_financial_rows_when_a_required_period_is_missing(cfg):
     assert [doc["id"] for doc in retriever.search(question, example)] == ["quarter"]
 
 
+def test_metric_bundle_routing_is_optional_and_off_by_default():
+    from evidence_routing import metric_pattern, route_evidence
+
+    names = ("netIncome", "totalRevenue", "grossProfit", "costOfRevenue", "operatingIncome", "totalCurrentAssets",
+             "totalCurrentLiabilities", "totalShareholderEquity", "longTermDebt", "shortTermDebt")
+    patterns = {"financial": {name.lower(): metric_pattern(name) for name in names}}
+    example = {"task": "FinancialTable"}
+    question = "What was ACME's gross profit margin in Q1 2022?"
+    plan = route_evidence(question, example, patterns, focused=True, options={"metric_bundles": True})
+    assert plan.bundle_financial == {"netincome", "costofrevenue", "operatingincome"}
+    assert not plan.concept_financial  # "profit" is already covered by the requested income lines
+    assert {slot[-1] for slot in plan.required_slots({"acme"})} == {"grossprofit", "totalrevenue"}
+    first, second = plan.optional_slots({"acme"})
+    assert not first and {slot[-1] for slot in second} == {"netincome", "costofrevenue", "operatingincome"}
+    off = route_evidence(question, example, patterns, focused=True, options={})
+    assert off.metrics["financial"] == {"grossprofit", "totalrevenue"} and off.optional_slots({"acme"}) == (set(), set())
+    debt = route_evidence("Does ACME rely more on borrowings than on equity financing as of 2022-06-30?", example,
+                          patterns, focused=True, options={"metric_bundles": True})
+    assert debt.concept_financial == {"longtermdebt", "shorttermdebt", "totalshareholderequity"}
+    assert not debt.bundle_financial
+    news = route_evidence("Is there positive news about ACME's debt in 2022?", {"task": "NewsSentiment"}, patterns,
+                          focused=True, options={"metric_bundles": True})
+    assert news.metrics["financial"] == set() and not news.bundles
+
+
+def test_metric_bundles_pack_neighbouring_lines_after_required_ones(cfg):
+    cfg["retrieval"]["mode"] = "bm25"
+    question = "What was ACME's net profit margin in Q1 2022?"
+    example = {**sample_example(), "question": question, "task": "FinancialTable",
+               "period": None, "cutoff": "2022-03-31"}
+    names = ("netIncome", "totalRevenue", "grossProfit", "operatingIncome", "researchAndDevelopment")
+    docs = [sample_doc(name, "2022-03-31", "financial", structured={
+        "indicator_name": name, "indicator_value": str(100 + i), "unit": "USD", "interval": "Quarter"})
+        for i, name in enumerate(names)]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    retriever = Retriever(cfg)
+    retriever.build()
+    trace = {}
+    assert {doc["id"] for doc in retriever.search(question, example, trace=trace)} == {"netIncome", "totalRevenue"}
+    assert "optional_inputs" not in trace
+    cfg["retrieval"]["metric_bundles"] = True
+    trace = {}
+    found = retriever.search(question, example, trace=trace)
+    assert {doc["id"] for doc in found} == {"netIncome", "totalRevenue", "grossProfit", "operatingIncome"}
+    assert [(item["metric"], item["status"]) for item in trace["required_inputs"]] == [
+        ("netincome", "packed"), ("totalrevenue", "packed")]
+    assert {item["metric"]: (item["tier"], item["status"]) for item in trace["optional_inputs"]} == {
+        "grossprofit": (2, "packed"), "operatingincome": (2, "packed")}
+    llm = FakeLLM()
+    ResearchSystems(llm, cfg).run("baseline", example, found, required_inputs=tuple(trace["required_inputs"]))
+    assert "RETRIEVAL GAPS" not in llm.calls[0]
+
+
+def test_metric_bundles_fill_unpaired_company_periods_and_concepts(cfg):
+    cfg["retrieval"]["mode"] = "bm25"
+    cfg["retrieval"]["top_k"] = 12
+    question = "How did the liquidity of ACME and Other change from March 31, 2022 to June 30, 2022?"
+    example = {**sample_example(), "question": question, "task": "FinancialTable", "companies": ["ACME", "Other"],
+               "period": None, "cutoff": "2022-06-30"}
+    docs = [sample_doc(f"{company}-{name}-{day}", day, "financial", company=company, structured={
+        "indicator_name": name, "indicator_value": "100", "unit": "USD", "interval": "Quarter"})
+        for company in ("ACME", "Other") for name in ("totalCurrentAssets", "totalCurrentLiabilities")
+        for day in ("2022-03-31", "2022-06-30")]
+    docs.append(sample_doc("distractor", "2022-06-30", "financial", structured={
+        "indicator_name": "researchAndDevelopment", "indicator_value": "5", "unit": "USD", "interval": "Quarter"}))
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", docs)
+    retriever = Retriever(cfg)
+    retriever.build()
+    trace = {}
+    assert "distractor" in {doc["id"] for doc in retriever.search(question, example, trace=trace)}
+    assert trace["required_inputs"] == []
+    cfg["retrieval"]["metric_bundles"] = True
+    trace = {}
+    found = {doc["id"] for doc in retriever.search(question, example, trace=trace)}
+    assert found == {doc["id"] for doc in docs} - {"distractor"}
+    assert trace["required_inputs"] == []
+    assert len(trace["optional_inputs"]) == 8
+    assert all(item["tier"] == 1 and item["status"] == "packed" for item in trace["optional_inputs"])
+
+
+def test_metric_bundles_keep_in_range_rows_of_the_requested_line(cfg):
+    cfg["retrieval"]["mode"] = "bm25"
+    cfg["retrieval"]["top_k"] = 12
+    question = "Which company, ACME or Other, grew gross profit more from Q1 2022 to Q4 2022?"
+    example = {**sample_example(), "question": question, "task": "FinancialTable", "companies": ["ACME", "Other"],
+               "period": None, "cutoff": "2022-12-31"}
+    quarters = ("2022-03-31", "2022-06-30", "2022-09-30", "2022-12-31")
+
+    def row(company, name, day):
+        return sample_doc(f"{company}-{name}-{day}", day, "financial", company=company, structured={
+            "indicator_name": name, "indicator_value": "100", "unit": "USD", "interval": "Quarter"})
+
+    gross = [row(company, "grossProfit", day) for company in ("ACME", "Other") for day in quarters]
+    extra = [row(company, name, day) for company in ("ACME", "Other")
+             for name in ("netIncome", "totalRevenue", "costOfRevenue", "operatingIncome") for day in quarters[::3]]
+    write_jsonl(Path(cfg["paths"]["data"]) / "processed/documents.jsonl", gross + extra)
+    retriever = Retriever(cfg)
+    retriever.build()
+    off = {doc["id"] for doc in retriever.search(question, example)}
+    cfg["retrieval"]["metric_bundles"] = True
+    on = {doc["id"] for doc in retriever.search(question, example)}
+    assert {doc["id"] for doc in gross} <= off and {doc["id"] for doc in gross} <= on
+    assert len(on) == 12 and len(on - off) == 4
+
+
 def test_news_guidance_is_experimental_and_applies_only_to_yes_no_news(cfg):
     example = {**sample_example(), "task": "NewsSentiment", "question": "Is there any positive news about ACME?"}
     llm = FakeLLM()

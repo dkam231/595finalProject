@@ -50,6 +50,9 @@ retrieval:
   mode: auto  # Local sentence-transformers + FAISS if available, otherwise TF-IDF.
   embedding_path: null  # Relative to MODEL_ROOT; never fetched automatically.
   device: cuda  # Dense embedding inference; lexical TF-IDF remains CPU preprocessing/search.
+  # BM25 only: after the required rows, also pack the lines read with them (a margin's income lines, the
+  # other debt lines) and lines a concept names (liquidity, debt, equity, profit). Never reported as gaps.
+  metric_bundles: false
 detectors:
   hhem_path: null
   hhem_foundation_path: null  # Local Flan-T5 config/tokenizer required by HHEM custom code.

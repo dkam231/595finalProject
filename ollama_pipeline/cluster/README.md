@@ -41,8 +41,9 @@ All commands run from the `ollama_pipeline` folder of this branch on a Great Lak
 ```bash
 git clone -b ollama-pipeline <repo-url> ~/595finalProject && cd ~/595finalProject/ollama_pipeline
 
-# 1. Environment (once)
+# 1. Environment (once). The venv needs its Python module loaded in every new shell:
 bash cluster/setup_env.sh
+module load $(cat ~/venvs/guard595/python_module)      # e.g. python/3.13.x; the scripts do this themselves
 
 # 2. The baseline results: unpack, then read how they were generated
 unzip calcrules-full-SjCv7juX-records.zip -d ~/baseline/export     # -> records/<model>/C1.jsonl, ...

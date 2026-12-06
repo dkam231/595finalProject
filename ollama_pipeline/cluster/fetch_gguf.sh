@@ -8,6 +8,8 @@ set -euo pipefail
 (( $# == 4 )) || { sed -n 2,6p "$0" >&2; exit 2; }
 repo=$1 file=$2 expected=$3 dest=$4
 VENV="${VENV:-$HOME/venvs/guard595}"
+# The venv's python needs the Python module it was built with (cluster/setup_env.sh saved its name).
+[[ -s "$VENV/python_module" ]] && module load "$(cat "$VENV/python_module")"
 
 mkdir -p "$dest"
 path="$("$VENV/bin/python" - "$repo" "$file" "$dest" <<'PY'

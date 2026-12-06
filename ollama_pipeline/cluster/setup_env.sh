@@ -18,6 +18,11 @@ if sys.version_info < (3, 10):
 PY
 
 [[ -x "$VENV/bin/python" ]] || python3 -m venv "$VENV"
+# The venv's python links to the module's libpython, so every later use must load the same module.
+# Save its exact name (with version); guard.slurm and fetch_gguf.sh load it from this file.
+module -t list 2>&1 | grep -iE '^python[^/]*/' | head -1 > "$VENV/python_module"
+[[ -s "$VENV/python_module" ]] || echo "$PY_MODULE" > "$VENV/python_module"
+echo "Python module for this venv: $(cat "$VENV/python_module")"
 "$VENV/bin/python" -m pip install --upgrade pip
 "$VENV/bin/python" -m pip install torch --index-url "$TORCH_INDEX"
 "$VENV/bin/python" -m pip install -r requirements.txt -r ../requirements.txt
@@ -29,5 +34,6 @@ from guard import DETECTOR_MODEL
 print("cached", DETECTOR_MODEL, "at", snapshot_download(DETECTOR_MODEL))
 PY
 
-"$VENV/bin/python" -m pytest -q tests/test_run_guard.py
+"$VENV/bin/python" tests/test_run_guard.py
 echo "Environment ready: $VENV"
+echo "Before using it by hand in a new shell: module load $(cat "$VENV/python_module")"

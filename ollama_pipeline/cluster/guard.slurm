@@ -62,6 +62,9 @@ if [[ "$MODE" != dry-run ]]; then
 fi
 
 [[ -n "$CUDA_MODULE" ]] && module load "$CUDA_MODULE"
+# The venv's python needs the Python module it was built with (cluster/setup_env.sh saved its name).
+py_module_file="$(dirname -- "$(dirname -- "$GUARD_PYTHON")")/python_module"
+[[ -s "$py_module_file" ]] && module load "$(cat "$py_module_file")"
 export PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 

@@ -1,0 +1,3 @@
+# run_guard.py / check_alignment.py outputs on the root baseline (dry runs, alignment, guard results,
+# llama-server logs): large, shared outside git.
+outputs/external/

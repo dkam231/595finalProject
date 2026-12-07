@@ -33,7 +33,10 @@ if [[ ! -d "$SRC" ]]; then
     git clone --depth 1 --branch "$TAG" https://github.com/ggml-org/llama.cpp "$SRC"
 fi
 # shellcheck disable=SC2086
-cmake -S "$SRC" -B "$SRC/$BUILD" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
+# GGML_NATIVE=OFF: the default -march=native targets the build node's CPU, and spgpu nodes differ
+# (a build from one node died with "Illegal instruction" on another). OFF still enables AVX, AVX2,
+# FMA and F16C. The model runs on the GPU, so this only affects the little work left on the CPU.
+cmake -S "$SRC" -B "$SRC/$BUILD" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_NATIVE=OFF \
       -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCHS" -DLLAMA_BUILD_TESTS=OFF $EXTRA_CMAKE_FLAGS
 cmake --build "$SRC/$BUILD" --target llama-server -j "$JOBS"
 

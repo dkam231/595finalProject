@@ -33,6 +33,7 @@
 # OUT_DIR         default outputs/external.   LIMIT  first N questions (dry-run, full).
 # N               questions per model for align (default 10). SAMPLE=random picks them at random (SEED).
 # GUARD_PYTHON    default ~/venvs/guard595/bin/python.   CUDA_MODULE  default cuda/12.8.2.
+# USE_MPS         1 (default): run an MPS daemon so LettuceDetect and llama-server share the GPU.
 # GCC_MODULE      gcc module llama-server was built with, if <server dir>/runtime_modules is missing.
 set -euo pipefail
 
@@ -66,6 +67,17 @@ fi
 # The venv's python needs the Python module it was built with (cluster/setup_env.sh saved its name).
 py_module_file="$(dirname -- "$(dirname -- "$GUARD_PYTHON")")/python_module"
 [[ -s "$py_module_file" ]] && module load "$(cat "$py_module_file")"
+if [[ "$MODE" != dry-run && "${USE_MPS:-1}" == 1 ]]; then
+    # Great Lakes GPUs run in EXCLUSIVE_PROCESS mode: once LettuceDetect (torch, this Python process)
+    # holds the GPU, llama-server cannot open it ("CUDA-capable device(s) is/are busy or
+    # unavailable"). An MPS daemon lets both processes share the GPU. USE_MPS=0 turns it off.
+    export CUDA_MPS_PIPE_DIRECTORY="${TMPDIR:-/tmp}/mps-pipe-${SLURM_JOB_ID:-$$}"
+    export CUDA_MPS_LOG_DIRECTORY="${TMPDIR:-/tmp}/mps-log-${SLURM_JOB_ID:-$$}"
+    mkdir -p "$CUDA_MPS_PIPE_DIRECTORY" "$CUDA_MPS_LOG_DIRECTORY"
+    nvidia-cuda-mps-control -d
+    trap 'echo quit | nvidia-cuda-mps-control >/dev/null 2>&1 || true' EXIT
+    echo "MPS daemon started ($CUDA_MPS_PIPE_DIRECTORY)"
+fi
 if [[ "$MODE" != dry-run ]]; then
     # llama-server needs the libstdc++ of the gcc it was built with (build_llama_server.sh saved the module).
     server="$("$GUARD_PYTHON" -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["models"]["gguf"]["server_path"])' "$CLUSTER_CONFIG")"
@@ -85,7 +97,7 @@ export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 
 echo "== $(date -Is) job ${SLURM_JOB_ID:-local} task ${SLURM_ARRAY_TASK_ID:-} mode=$MODE family=$family"
 echo "baseline: $BASELINE_ROOT"
-nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+nvidia-smi --query-gpu=name,memory.total,driver_version,compute_mode --format=csv
 "$GUARD_PYTHON" --version
 git log -1 --oneline 2>/dev/null || true
 

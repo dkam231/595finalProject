@@ -69,6 +69,9 @@ py_module_file="$(dirname -- "$(dirname -- "$GUARD_PYTHON")")/python_module"
 if [[ "$MODE" != dry-run ]]; then
     # llama-server needs the libstdc++ of the gcc it was built with (build_llama_server.sh saved the module).
     server="$("$GUARD_PYTHON" -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["models"]["gguf"]["server_path"])' "$CLUSTER_CONFIG")"
+    # Its shared libraries (libllama.so, libggml*.so) sit next to it; a build copied from another
+    # folder still points at its old build folder, so let the loader look here too.
+    export LD_LIBRARY_PATH="$(dirname -- "$server")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     runtime="$(dirname -- "$server")/runtime_modules"
     if [[ -s "$runtime" ]]; then
         while read -r m; do [[ -n "$m" ]] && module load "$m"; done < "$runtime"

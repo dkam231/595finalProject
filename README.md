@@ -8,13 +8,15 @@ by an aggregator. The same
 Qwen, Llama, or Phi checkpoint is used for every agent in a comparison. There is
 no training and no paid inference API.
 
-**Implementation status: code and a baseline notebook are written; models and
-notebook cells have not been executed by the implementation author.** Raw data
-is now present from the user's download, and its record schema has been inspected.
-The original preparation rejected all 5,676 questions. The schema adapter has
-been corrected but not re-executed. Updated preprocessing, added regression tests,
-and GGUF/backend compatibility still require server validation. No measured model
-results or hardware recommendations have been fabricated.
+**Status (December 7, 2026).** All three models (Qwen3.5-4B, Phi-4-mini-instruct and
+Llama-3.2-3B-Instruct) have answered all 4,439 eligible FinTMMBench questions with both
+systems, and every answer has been graded. The project went through a series of full runs.
+Each one changes one thing, and each is compared with the run before it question by question.
+The latest graded run reaches 44.4% (C1) and 43.3% (C3) with Qwen. Section 19 summarizes
+what each run changed and what it fixed.
+[595_RESULTS.md](595_RESULTS.md) tells the whole story step by step, with costs and caveats.
+[RUN_HISTORY.md](RUN_HISTORY.md) lists every run and pilot, and
+[notebooks/final_results.ipynb](notebooks/final_results.ipynb) has the tables and figures.
 
 Financial answers can contain correct arithmetic applied to the wrong period,
 unsupported sentiment claims, or invented evidence. We therefore measure answer
@@ -45,7 +47,7 @@ flowchart LR
     L --> C3[C3 specialists and aggregator]
     C1 --> E[Saved traces]
     C3 --> E
-    E --> A[Answer metrics and independent HHEM]
+    E --> A[Graders: rules, Qwen judge, xVerify]
     G[Gold labels: evaluation only] --> A
     A --> H[Human review and reports]
 ```
@@ -82,16 +84,27 @@ parent/
     ├── models.py
     ├── data.py
     ├── retrieval.py
-    ├── systems.py
+    ├── evidence_routing.py           # Which rows, dates and companies a question needs
+    ├── systems.py                    # C1 and C3 prompts and calls
+    ├── grading.py                    # Rules, Qwen judge, xVerify and consensus grading
+    ├── assertions.py                 # Extracts the final answer and checks it against the reference
     ├── detectors.py
     ├── evaluation.py
     ├── utils.py
     ├── config.example.yaml            # Copy to config.yaml before running
+    ├── configs/                       # Settings of the published full runs (relative paths)
     ├── requirements.txt
     ├── README.md
+    ├── 595_RESULTS.md                 # Results, step by step
+    ├── RUN_HISTORY.md                 # Every run and pilot
+    ├── RETRIEVAL_FIXES.md             # Evidence-gap analysis and the metric-bundles fix
     ├── baseline_summary.ipynb         # Walkthrough and saved baseline results
     ├── notebooks/final_results.ipynb  # Final graded results, tokens and latency (built from final_results.py)
     ├── scripts/build_results_notebook.py  # Rebuilds that notebook from saved files
+    ├── scripts/full_routing_run.slurm # One model's full run (array task 0 Qwen, 1 Phi, 2 Llama)
+    ├── scripts/judge_grading.slurm    # Qwen judge, then verify_grading.slurm for xVerify
+    ├── scripts/task_classifier/       # Question-type classifier that routes retrieval
+    ├── scripts/analysis/              # Run comparisons and error analysis (login-node friendly)
     ├── train.sh                       # Slurm/interactive GPU baseline launcher
     ├── scripts/monitor_progress.py    # Read-only live tqdm display for an existing run
     ├── .gitignore
@@ -133,6 +146,8 @@ The eight main modules deliberately keep related operations together:
 | `models.py` | `discover_checkpoints`, `resolve_checkpoint`, `hardware`, `LocalLLM` | External paths and prompts → checkpoint metadata and generation dictionaries | Uses utils; used by systems through main |
 | `data.py` | `download_dataset`, `records`, `normalize_example`, `prepare_dataset`, `inference_input` | Official JSON or existing files → audited examples/documents | Uses utils; used by prepare, retrieval, main |
 | `retrieval.py` | `eligible_document`, `format_evidence`, `Retriever` | Documents, company, cutoff, query → ranked eligible passages | Uses data/utils; common input to both systems |
+| `evidence_routing.py` | `route_evidence` (its route's `optional_slots` adds metric bundles) | Question text + metadata → required source types, companies, metrics and dates | Used by retrieval |
+| `grading.py` | Stages `freeze`, `grade`, `report`, `calibrate` | Saved answers + references → versioned verdicts per grader | Runs after generation; never reruns a model |
 | `systems.py` | `ResearchSystems`, `deterministic_findings`, `percent_change`, `claim_text` | Public example + shared evidence → C1/C3 trace | Uses model interface; no gold access |
 | `detectors.py` | `detector_path`, `HHEMDetector` | Local checkpoint + claims/evidence → status/scores | HHEM only in evaluation |
 | `evaluation.py` | `score_answer`, `evaluate`, `paired_comparison`, `report` | Saved outputs + gold + optional labels → CSV, JSON, figures | Uses utils/systems; runs after generation |
@@ -180,6 +195,10 @@ The implementation audit found these files, without loading their weights:
 | Qwen | `../models/llm/Qwen3.5-4B/Qwen3.5-4B-Q4_K_M.gguf` | GGUF | No |
 | Llama | `../models/llm/Llama-3.2-3B-Instruct/Llama-3.2-3B-Instruct-Q4_K_M.gguf` | GGUF | No |
 | Phi | `../models/llm/Phi-4-mini-reasoning/Phi-4-mini-reasoning-Q4_K_M.gguf` | GGUF | No |
+
+This table is the original pre-run audit. All three families have since been loaded and run on the GPU.
+From `notask-full-y6wzt4qr` on, Phi is Phi-4-mini-instruct Q4_K_M, loaded from `../models-phi-instruct`
+through `MODEL_ROOT`, because the reasoning variant always thinks.
 
 No HHEM or embedding checkpoint was found in the bounded audit.
 These are absent dependencies, not executed experiments with negative results.
@@ -369,9 +388,8 @@ indicator name/value, unit, type and UUID. News records have text, date, UUID an
 company/symbol lists, including multi-company articles. Actual raw row counts
 were 35,038 financial indicators, 124,130 stock indicators and 3,143 news records;
 indicator rows are not the same unit as whole tables or daily OHLCV observations.
-The corrected adapter and its new regression test have not been executed.
-The existing zero-eligible report describes a failed preprocessing attempt,
-not an experimental result.
+The corrected adapter has since been run. Of its 5,676 questions, 4,439 are eligible. The other
+1,237 need a chart image or lack the company or cutoff date that retrieval needs.
 
 QA aliases in `data.fields` match keys ignoring case, underscores, and spaces.
 `Question` and `question` match, for example. If the source calls the answer
@@ -507,9 +525,10 @@ Without this local dependency HHEM would fail offline even with its own weights.
 ## 10. Multi-agent pipeline (C3 / E2)
 
 All three specialists use the same loaded checkpoint, the same generation settings
-and the shared initial evidence pool. Specialists see only their source type;
-missing source types cause an explicit insufficient-evidence instruction. The
-aggregator sees all shared original passages and structured specialist records.
+and the shared initial evidence pool. Specialists see only their source type. A
+specialist with no evidence of its type is skipped and listed as not consulted, so
+C3 makes two to four calls. The aggregator sees all shared original passages and
+the specialist reports.
 
 | Role | Source | Implemented support |
 |---|---|---|
@@ -528,8 +547,24 @@ Calculations are explicitly scoped to the **retrieved sample**. They are not
 asserted to cover the requested entire period. Arbitrary nested table layouts,
 complete moving averages, RSI and full-period volume indicators are not implemented
 as deterministic features. The model can interpret supplied evidence but must not
-invent missing observations. No adaptive specialist router is implemented: all
-three specialists and one aggregator are called, normally four generations.
+invent missing observations. No adaptive specialist router is implemented: every
+specialist with evidence of its type is called, then the aggregator.
+
+**Aggregator instruction (`experiments.aggregator_answers_directly`).** By default
+the aggregator is told to cross-check the specialists and report conflicts and
+unresolved gaps. In `bundles-full-g19sLgKl` it copied a specialist's answer on
+78–88% of questions. Because each specialist sees only one source type, a question
+that needs prices and financial rows together (P/E, P/S, P/B) leaves every
+specialist without part of its inputs. Each one then says "insufficient evidence",
+and the aggregator repeats that. Where C1 answered such a question correctly, C3
+refused 47–57% of the time, against 5–6% on questions needing one source type.
+With the flag on, the aggregator is told that each specialist saw only its own type.
+It is asked to answer from all of the evidence under C1's rules, still using the
+reports to cross-check facts and calculations, which is where C3 beats C1. Only the
+aggregator prompt changes, so C1 and specialist calls replay from the generation
+cache. The flag is off by default, so earlier runs are unchanged. Its full run,
+`aggdirect-full-Db7xrzM5`, was submitted on Dec 6. `scripts/analysis/c3_vs_c1.py`
+reproduces the diagnosis for any graded run.
 
 Illustration only: for a question about ACME's price movement and news, the
 technical agent reports supported price endpoints, the sentiment agent summarizes
@@ -547,18 +582,33 @@ character windows, initially 2,400 characters with 200 overlap. They are not
 silently truncated to a single passage. The structured payload remains available
 for recognizable deterministic scalar calculations.
 
-The shared retriever uses the public task and question to select news, stock
-records, financial tables, or a combination. Company names and ticker aliases
+The shared retriever uses the question to select news, stock records, financial
+tables, or a combination. The benchmark's own question type (FinancialTable,
+StockPrice, ...) is never used, because a real system would not have it. Instead a
+classifier trained on question text predicts the type, and retrieval follows the
+prediction when its confidence is at least 0.5. The classifier is TF-IDF with
+logistic regression, model `tfidf-lr-d3e5fbb8e252` in `scripts/task_classifier/`,
+96.5% accurate on held-out folds. The prediction steers retrieval only; prompts
+never see it. Company names and ticker aliases
 come from the corpus. The question's availability cutoff and any explicit
 date range constrain the candidates before ranking. A request for a daily
 stock metric targets the requested trading date and indicator. Financial
 queries favor the requested metrics and reporting periods, while news
 articles within a date range are ranked by their content.
 
-The default evidence budget is four passages. Ranking covers the requested
-source types, companies, and periods within that budget and selects at most one
-passage per source record. Queries with no eligible matches produce an empty
-evidence list. Dataset reference IDs are reserved for evaluation.
+The default evidence budget in `config.example.yaml` is four passages. The full
+runs use BM25 with up to 12 passages and 12,000 characters (see `configs/`).
+Ranking covers the requested source types, companies, and periods within that
+budget and selects at most one passage per source record. Queries with no eligible
+matches produce an empty evidence list. Dataset reference IDs are reserved for
+evaluation.
+
+`retrieval.metric_bundles` (on from `bundles-full-g19sLgKl`) also packs the rows a
+calculation usually needs. Examples are current assets and current liabilities for
+"liquidity", every company and date in a multi-company comparison, and neighbouring
+lines on the same statement. These extra rows are optional and are never reported
+to the model as missing. They raised the share of questions with every cited
+document packed from 64.1% to 67.4%; see [RETRIEVAL_FIXES.md](RETRIEVAL_FIXES.md).
 
 Without a local embedding checkpoint, TF-IDF cosine ranking is used. Matrix files
 and per-query evidence/score results are saved under `cache/retrieval`. A local
@@ -579,9 +629,9 @@ the same initial evidence pool.
 
 | Model checkpoint | E0 / baseline | E2 / multiagent |
 |---|---|---|
-| Qwen3.5-4B Q4_K_M | Implemented; inspect saved runs for results | Implemented; requires validation |
-| Llama-3.2-3B-Instruct Q4_K_M | Implemented; inspect saved runs for results | Implemented; requires validation |
-| Phi-4-mini-reasoning Q4_K_M | Implemented; inspect saved runs for results | Implemented; requires validation |
+| Qwen3.5-4B Q4_K_M (thinking off) | Full runs complete (Section 19) | Full runs complete (Section 19) |
+| Llama-3.2-3B-Instruct Q4_K_M | Full runs complete | Full runs complete |
+| Phi-4-mini-instruct Q4_K_M (reasoning variant until `routing-full-bw4trdi4`) | Full runs complete | Full runs complete |
 
 Controls are the base weights, question subset, initial evidence, seed, answer
 format, generation limits and evaluator. Examples are sorted by a hash of seed
@@ -895,11 +945,9 @@ results. Caches improve repeatability but do not replace those records.
 
 ## 18. Research limitations
 
-This is a code-first implementation awaiting server validation. Core risks are
-unverified upstream schema and GGUF compatibility, small-model capability limits,
-detector domain shift, and incomplete financial source metadata. The text condition
-excludes known image/chart questions and cannot be claimed as full FinTMMBench
-performance. Unknown image dependencies may need further schema-based exclusion.
+The main limits are small-model capability, grader uncertainty and incomplete
+financial source metadata. The text condition excludes known image/chart questions
+and cannot be claimed as full FinTMMBench performance. Unknown image dependencies may need further schema-based exclusion.
 Ambiguous company mapping and complex financial tables require explicit adapter
 work, not silent heuristic success.
 
@@ -912,38 +960,71 @@ aggregation or correct arithmetic. Multi-agent calls add compute, and missing
 specialist evidence can reduce their usefulness. Qualitative and causal claims
 still require careful review.
 
-No upper-memory bounds, throughput, latency, detector calibration, or measured
-performance improvement has been established. No real model or detector experiment
-has been run by the implementation author. The user has downloaded raw data;
-the corrected preprocessing still needs real-data server validation. The synthetic
-schema regression tests pass as part of the 32-test unit/contract suite.
+Measured limits from the full runs:
+
+- **Graders disagree** on 6–12% of answers (most often on Phi's). The headline
+  counts these as wrong, so accuracy is a lower bound; the consensus high end
+  counts them as right.
+- **Changes were chosen by studying errors on the same 4,439 questions** they are
+  measured on. There is no held-out test split, so gains may be somewhat optimistic.
+  To limit this, no change is aimed at the benchmark's answer patterns. Examples:
+  all 776 yes/no NewsSentiment references are "Yes", but the prompts do not lean
+  toward Yes; the benchmark's EPS uses gross profit, but the prompts use the
+  textbook formula; and 37 StockPrice references that say "only one data point"
+  are reported rather than matched.
+- **Some cited evidence is unusable.** The benchmark sometimes cites documents dated
+  after the question's cutoff, or about an unrelated company. Retrieval never uses
+  these.
+- **One seed with greedy decoding**, so run-to-run variance is not measured. The
+  paired McNemar tests compare the same questions across runs.
+- **Answering more questions can mean more wrong answers.** Calculation rules lowered
+  refusals but also precision (right among answered), for example Qwen C1 63.6% → 58.7%.
+
+The unit/contract suite has 134 tests (synthetic data and mocked inference).
 
 ## 19. Results and conclusions
 
-**Final results:** `notebooks/final_results.ipynb` has accuracy under all three graders, the paired
-C1 vs C3 tests, outcomes, tokens and latency for the full routing run. It reads saved files only.
-The [calculation-rules run config](configs/calcrules-full.yaml) records the settings for those results.
-Rebuild the notebook on a compute node with
-`python scripts/build_results_notebook.py --execute`. The table below records the state
-before the runs and is kept for history.
+**Accuracy** below is the share of all 4,439 eligible questions answered correctly under
+the consensus grader's low end. An answer counts as correct when the rules accept it, or
+when the Qwen judge and xVerify both do. Refusals and cut-off answers count as wrong.
+Results under each grader separately are in [595_RESULTS.md](595_RESULTS.md).
 
-| Deliverable | Current state |
-|---|---|
-| Eight-module implementation and CLI | Written |
-| Local checkpoint inventory | Three GGUF paths observed; none loaded |
-| FinTMMBench downloader and normalization | Raw files present; schema inspected; corrected preparation unexecuted |
-| Baseline / multi-agent execution | Unexecuted |
-| HHEM checkpoint | Missing from audited model tree |
-| Unit/contract tests | 32 passed; synthetic data and mocked inference |
-| Baseline notebook | Written; no cells executed or measurements inserted |
-| Accuracy, hallucination rates and timing | Unavailable |
-| Human labels | None |
-| Tables and figures | Generated only after real runs and evaluation |
+### What each full run changed
 
-There is no empirical conclusion yet. After actual experiments, report observed
-fixes, regressions, confidence intervals, failure/exclusion counts and measured
-costs using the generated artifacts. Do not replace unavailable cells with
-imagined values or treat successful code generation as scientific validation.
+| Run | What changed, in plain English | What it fixed | Qwen C1 / C3 | Phi C1 / C3 | Llama C1 / C3 |
+|---|---|---|---|---|---|
+| `routing-full-bw4trdi4` | First complete C1 vs C3 comparison. Models were told each question's benchmark category, and Qwen's slow "thinking" mode was on. | Nothing: the category is a hint a real system would not have, so this run is **not a fair test** and is not compared. | 28.3 / 33.5* | 34.9 / 33.5 | 22.0 / 22.8 |
+| `notask-full-y6wzt4qr` | Removed the category from prompts and retrieval. Thinking off for every model; Phi switched to its instruct version. | Fairness and speed. This is the honest starting point. | 36.6 / 35.3 | 29.9 / 24.3 | 20.6 / 20.7 |
+| `taskclf-full-4jjdhaa8` | A small classifier guesses the question type from its wording, only to decide where to search (news, prices or financial tables). | Searches in the wrong place, mostly on news-event questions (+8 to +15 points there). | 38.0 / 36.3 | 30.8 / 25.1 | 22.2 / 22.9 |
+| `calcrules-full-SjCv7juX` | Prompt rules: numbers stated in the question are facts, and standard formulas for market cap, P/E, P/S, P/B and dividend yield. | Refusals on questions such as "assume 1 billion shares", where models said the number "was not in the evidence". The biggest single gain, though some former refusals became wrong answers. | 43.7 / 42.5 | 35.3 / 28.1 | 25.3 / 25.6 |
+| `bundles-full-g19sLgKl` | Retrieval also packs the rows a calculation needs (`retrieval.metric_bundles`). | Missing rows on financial-table questions. Questions with every cited document rose from 64% to 67%, but the gain was small: those are hard multi-step calculations. | **44.4 / 43.3** | **35.8 / 28.7** | **25.2 / 26.0** |
+| `aggdirect-full-Db7xrzM5` | C3's aggregator answers from all the evidence instead of repeating specialists that each saw only part of it (Section 10). | C3 refusing questions that C1 answers correctly, mostly ones that need prices and financials together. | submitted Dec 6, results pending | | |
+
+\* Qwen C3 in the first run covers only the 2,019 questions answered before that run was stopped.
+
+Every run after `notask-full` changes one thing and is compared with the run before it
+on the same questions, with exact McNemar tests (`scripts/analysis/compare_graded_runs.py`).
+The calcrules gain is significant in all six model × system cells. The bundles gain is
+significant in five; Llama C1 is flat.
+
+### Conclusions so far
+
+1. **Specialists do not beat a single call overall.** C3 trails C1 for Qwen (−1.1 points)
+   and Phi (−7.1), and is slightly ahead for Llama (+0.8). C3 wins where its aggregator
+   redoes a calculation, and loses where it repeats a specialist's refusal or hedge.
+2. **The extra calls are not worth it yet.** C3 makes about twice the calls, spends about
+   2.4× the tokens, and takes about twice the GPU time of C1.
+3. **The model matters more than the architecture.** Qwen leads Phi by about 9 points and
+   Llama by about 19 under C1. Phi loses the most under C3, mostly through hedged news-sentiment answers.
+4. **Refusals are the largest loss.** In the bundles run, refusals are 23% (C1) and 31% (C3) of Qwen's answers and
+   38% / 41% of Llama's. Even with every cited document retrieved, Qwen C1 is right only 52% of the time.
+
+The results notebook currently shows `calcrules-full-SjCv7juX`, with settings in
+[configs/calcrules-full.yaml](configs/calcrules-full.yaml). The other published run settings are
+[configs/bundles-full.yaml](configs/bundles-full.yaml) and
+[configs/aggdirect-full.yaml](configs/aggdirect-full.yaml). Rebuild the notebook for another run with
+`FIN_RUN=<run> python scripts/build_results_notebook.py --execute`. It overwrites
+`artifacts/analysis/final/`, so copy that folder first.
 
 ## 20. Extending the implementation
 
@@ -1214,9 +1295,8 @@ with the selected run. Multiple runs are never automatically combined. Change
 CLI artifacts such as `artifacts/study`.
 
 Numbering, resume metadata and concurrency regression tests are written in
-`tests/test_pipeline.py` and pass as part of the 32-test suite. Bash syntax checks
-also pass. No real-model experiment, notebook execution, installation or Slurm
-submission was performed during this validation.
+`tests/test_pipeline.py` and pass as part of the test suite. Bash syntax checks
+also pass.
 
 ## 23. Live tqdm progress for an active benchmark
 

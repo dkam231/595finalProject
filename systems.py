@@ -52,6 +52,22 @@ CALCULATION_RULES = (
     "(revenue / shares); P/B = stock price / (shareholders' equity / shares); dividend yield = "
     "(dividends paid / shares) / stock price * 100%. Show the arithmetic briefly in the explanation."
 )
+AGGREGATOR_INSTRUCTION = (
+    "\nAGGREGATOR: Cross-check specialist claims against original evidence. "
+    "Report conflicts and unresolved gaps. Preserve numbers, units and reporting periods. "
+    "A specialist assertion is not evidence by itself. Return final JSON."
+)
+# experiments.aggregator_answers_directly: in bundles-full-g19sLgKl the aggregator copied a specialist's answer on
+# 78-88% of questions. Each specialist sees only its own source type, so on questions C1 got right that need prices
+# and financial rows together (P/E, P/S, P/B) every specialist said insufficient evidence and C3 refused 47-57% of
+# them (5-6% on single-source questions). The aggregator keeps the cross-check, which is where C3 beats C1.
+DIRECT_AGGREGATOR_INSTRUCTION = (
+    "\nAGGREGATOR: Each specialist saw only the evidence of its own type (prices, news or financial "
+    "statements), so a specialist that reports insufficient evidence speaks for that type alone. Answer the "
+    "question yourself from all of the evidence above, under the same rules as answering it directly. Use the "
+    "specialist reports to cross-check facts and calculations against the evidence; a specialist assertion is "
+    "not evidence by itself. Preserve numbers, units and reporting periods. Return final JSON."
+)
 _ANSWER_FIRST_KEYS = re.compile(r"keys answer \((a concise final value or statement)\), explanation \(([^)]*)\), ")
 
 
@@ -259,11 +275,10 @@ class ResearchSystems:
             specialists.append({"role": role, "status": generation["status"], "consulted": True,
                                 "findings": generation["parsed_answer"], "calculations": calculations,
                                 "allowed_evidence_ids": [d["id"] for d in docs]})
+        direct = self.cfg.get("experiments", {}).get("aggregator_answers_directly", False)
         prompt = (initial_prompt(example, documents, missing_inputs, finding=finding, guidance=guidance) +
                   "\nSPECIALIST REPORTS\n" + json.dumps(specialists) +
-                  "\nAGGREGATOR: Cross-check specialist claims against original evidence. "
-                  "Report conflicts and unresolved gaps. Preserve numbers, units and reporting periods. "
-                  "A specialist assertion is not evidence by itself. Return final JSON.")
+                  (DIRECT_AGGREGATOR_INSTRUCTION if direct else AGGREGATOR_INSTRUCTION))
         final = self.generate_final(prompt, example)
         generations.append(final)
         return {"status": "ok" if all(g["status"] == "ok" for g in generations) else "error",

@@ -472,6 +472,30 @@ def test_multiagent_structure_and_aggregation(cfg, specialist_budget):
     assert llm.output_budgets[-1] == 8192
 
 
+def test_aggregator_answers_directly_changes_only_the_aggregator_instruction(cfg):
+    from systems import AGGREGATOR_INSTRUCTION, DIRECT_AGGREGATOR_INSTRUCTION
+
+    docs = [sample_doc("t1"), sample_doc("s1", role="sentiment"), sample_doc("f1", role="financial")]
+    off = FakeLLM()
+    ResearchSystems(off, cfg).run("multiagent", sample_example(), docs)
+    ResearchSystems(off, cfg).run("baseline", sample_example(), docs)
+    assert off.calls[3].endswith(AGGREGATOR_INSTRUCTION)
+    # The flag-off prompt is the one earlier runs cached, so their aggregator calls still replay.
+    assert AGGREGATOR_INSTRUCTION.endswith("Report conflicts and unresolved gaps. Preserve numbers, units and "
+                                           "reporting periods. A specialist assertion is not evidence by itself. "
+                                           "Return final JSON.")
+
+    cfg["experiments"]["aggregator_answers_directly"] = True
+    on = FakeLLM()
+    ResearchSystems(on, cfg).run("multiagent", sample_example(), docs)
+    ResearchSystems(on, cfg).run("baseline", sample_example(), docs)
+    # Specialists and C1 are unchanged, so they replay from the cache; only the aggregator call is new.
+    assert on.calls[:3] == off.calls[:3] and on.calls[4] == off.calls[4]
+    assert on.calls[3] == off.calls[3][:-len(AGGREGATOR_INSTRUCTION)] + DIRECT_AGGREGATOR_INSTRUCTION
+    assert "SPECIALIST REPORTS" in on.calls[3] and "cross-check" in DIRECT_AGGREGATOR_INSTRUCTION
+    assert "unresolved gaps" not in DIRECT_AGGREGATOR_INSTRUCTION
+
+
 def test_removed_guarded_system_is_rejected(cfg):
     from main import parser
     with pytest.raises(SystemExit) as exc:

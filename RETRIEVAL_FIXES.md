@@ -79,21 +79,28 @@ retrieval reproduces the calcrules run exactly: 0 of 4,439 questions differ.
   12-passage cap. Without the fix, leftover passages happened to hold the cited rows. Fixing ranges and raising
   the passage cap for small table rows would address them.
 
-## 5. Accuracy change: estimated, not yet measured
+## 5. Accuracy change: estimated, then measured
 
-Graded accuracy is pending. The estimate below moves each question that gains full coverage to
-its task's full-evidence accuracy, and each question that loses it to the partial-evidence accuracy:
+**Measured on 2026-12-06** (`bundles-full-g19sLgKl` graded, compared with calcrules question by question by
+`scripts/analysis/compare_graded_runs.py`; outputs in
+`artifacts/analysis/compare-calcrules-full-SjCv7juX-vs-bundles-full-g19sLgKl/`). The gain is real but about half
+the estimate. Questions that newly got all cited evidence went from about 8% to 15% right, not to their task's
+full-evidence accuracy, so the "Value" column in §2 overstates fixes by roughly 2×. Llama C1 did not improve.
+See step 12 in [595_RESULTS.md](595_RESULTS.md).
 
-| Model | System | Accuracy now | Estimated change | Estimated accuracy |
-|---|---|---|---|---|
-| Qwen | C1 | 43.7% | +1.5 | 45.2% |
-| Qwen | C3 | 42.5% | +1.8 | 44.2% |
-| Phi | C1 | 35.3% | +1.4 | 36.7% |
-| Phi | C3 | 28.1% | +1.3 | 29.4% |
-| Llama | C1 | 25.3% | +1.0 | 26.3% |
-| Llama | C3 | 25.6% | +1.0 | 26.6% |
+The estimate moved each question that gains full coverage to its task's full-evidence accuracy, and each question
+that loses it to the partial-evidence accuracy:
 
-These numbers may be off in either direction:
+| Model | System | Before (calcrules) | Estimated change | Measured change | Measured accuracy | Gained / lost questions (p) |
+|---|---|---|---|---|---|---|
+| Qwen | C1 | 43.7% | +1.5 | **+0.7** | 44.4% | +56 / −24 (p < 0.001) |
+| Qwen | C3 | 42.5% | +1.8 | **+0.8** | 43.3% | +65 / −26 (p < 0.001) |
+| Phi | C1 | 35.3% | +1.4 | **+0.5** | 35.8% | +46 / −24 (p = 0.01) |
+| Phi | C3 | 28.1% | +1.3 | **+0.6** | 28.7% | +46 / −22 (p = 0.005) |
+| Llama | C1 | 25.3% | +1.0 | **−0.1** | 25.2% | +33 / −34 (p = 1) |
+| Llama | C3 | 25.6% | +1.0 | **+0.4** | 26.0% | +46 / −28 (p = 0.047) |
+
+p is an exact McNemar test on the paired answers. Before the measurement, the estimate's known risks were:
 
 - **Too high:** much of the new coverage is gross profit for EPS and P/E questions. The benchmark computes those
   from gross profit, while the prompt keeps the textbook formula (net income), so some of those questions may
@@ -101,11 +108,11 @@ These numbers may be off in either direction:
 - **Too low:** it counts only questions that move to *full* coverage. Another 560 questions also get different
   evidence without gaining or losing full coverage, and some of it is closer to what they need.
 
-**To measure it:** run the three models with the setting on. Only the 732 questions whose evidence changed need new
-model calls; the other answers replay from the calcrules generation cache. Then grade with the usual chain
-and compare with calcrules question by question.
+**How it was measured:** the three models ran with the setting on. Only the 732 questions whose evidence changed
+got new model calls; every other answer replayed unchanged from the calcrules generation cache. The run was
+graded with the usual chain and compared with calcrules question by question.
 
-**Submitted on 2026-12-06** as `artifacts/runs/bundles-full-g19sLgKl` (details in its `jobs.json`):
+**Run on 2026-12-06** as `artifacts/runs/bundles-full-g19sLgKl` (details in its `jobs.json`):
 
 - GPU jobs: Qwen 401167 (`cse595f26_class`, 4 h, requeues itself if needed), Phi 401168 and Llama 401169
   (`eecs542f26s001_class`, 8 h; Llama starts when Phi finishes).

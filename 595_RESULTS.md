@@ -32,10 +32,11 @@ The first baseline predates the model graders and is scored by the deterministic
 | 8. Task label removed, thinking off | `notask-full-y6wzt4qr` | 36.6% | 35.3% | 29.9% | 24.3% | 20.6% | 20.7% |
 | 9. Retrieval routed by a trained classifier | `taskclf-full-4jjdhaa8` | 38.0% | 36.3% | 30.8% | 25.1% | 22.2% | 22.9% |
 | 10. Calculation rules in the prompt | `calcrules-full-SjCv7juX` | **43.7%** | **42.5%** | **35.3%** | **28.1%** | **25.3%** | **25.6%** |
-| 12. Better evidence (running) | `bundles-full-g19sLgKl` | ~45.2% | ~44.2% | ~36.7% | ~29.4% | ~26.3% | ~26.6% |
+| 12. Better evidence | `bundles-full-g19sLgKl` | **44.4%** | **43.3%** | **35.8%** | **28.7%** | **25.2%** | **26.0%** |
+| 13. C3 aggregator answers from all evidence | `aggdirect-full-Db7xrzM5` | (C1 unchanged) | pending | (C1 unchanged) | pending | (C1 unchanged) | pending |
 
 \* Qwen C3 in step 7 covers only 2,019 questions: that run was stopped when the setup was changed.
-Step 12 values are estimates until its run finishes.
+Step 13 was submitted on Dec 6 and only changes C3. Its results are pending.
 
 The jump from the first baseline mixes better systems with a better grader. On the rules alone, which is
 the same yardstick as the first baseline, Qwen C1 went from 0.02% to 30.7%. With the model graders added it
@@ -280,7 +281,7 @@ evidence, only 53.5% were right. Findings:
    references are defective: 104 contradict the benchmark's own explanation and 7 name a company that is not in the
    question. These are reported, not fixed.
 
-### Step 12. Better evidence: `retrieval.metric_bundles` (Dec 6, run in progress)
+### Step 12. Better evidence: `retrieval.metric_bundles` (Dec 6)
 
 Only 64% of questions get every cited document. With full evidence, Qwen C1 is right 53.5% of the time; with
 partial or no evidence, 24–28%.
@@ -297,9 +298,24 @@ required evidence.
 (FinancialTable 51.7% → 60.6%). 159 questions gain full coverage and 13 lose it. The gain is the same on two
 fixed halves of the questions, so it is not tuned to the questions inspected.
 
-**Estimated accuracy:** +1.0 to +1.8 points (the "At a glance" table). The GPU run `bundles-full-g19sLgKl` is in
-progress. Only the 732 questions whose evidence changed need new model calls; the rest replay from step 10's
-cache. Full details: `RETRIEVAL_FIXES.md`.
+**Measured accuracy:** +0.4 points pooled for C1 and +0.6 for C3, about half the +1.0 to +1.8 estimated from
+coverage. Qwen and Phi gain in both systems and Llama C3 gains (five of six cells significant, exact McNemar
+p < 0.05); Llama C1 is flat. All of the gain is on FinancialTable questions. Questions that newly got every cited
+document rose only from about 8% to 15% correct: they are hard multi-step calculations, so evidence was not their
+only problem. Only the 732 questions whose evidence changed were regenerated; answers elsewhere replayed
+identically from step 10's cache. Full details: `RETRIEVAL_FIXES.md`.
+
+### Step 13. C3's aggregator answers from all the evidence: `aggdirect-full-Db7xrzM5` (submitted Dec 6)
+
+In step 12, C3's aggregator copies a specialist's answer on 78–88% of questions. Each specialist sees only one
+source type, so for a question that needs prices and financial rows together (P/E, P/S, P/B), every specialist
+says "insufficient evidence" and the aggregator repeats it. Where C1 answered such a question correctly, C3
+refused 47–57% of the time, against 5–6% on questions needing one source type.
+
+`experiments.aggregator_answers_directly` tells the aggregator that each specialist saw only its own type and asks
+it to answer from all of the evidence, still cross-checking the specialists' facts and calculations. C1 and the
+specialist calls replay from step 12's cache, so only aggregator calls are new. Expect fewer refusals and some
+more wrong answers: on questions where C3 refused and C1 answered, C1 was right about as often as wrong.
 
 ## What it costs: C1 vs C3 (step 10)
 

@@ -69,6 +69,8 @@ experiments:
   calculation_rules: false
   # JSON key order explanation, answer, evidence_ids, so the answer follows the worked reasoning.
   explanation_first: false
+  # C3 aggregator answers from all evidence; specialists each saw one source type (systems.DIRECT_AGGREGATOR_INSTRUCTION).
+  aggregator_answers_directly: false
 evaluation:
   bootstrap_samples: 2000
   numeric_relative_tolerance: 0.01

@@ -15,6 +15,7 @@ identical text, identical final answer, same finish reason.
 """
 import argparse
 import json
+import random
 import sys
 from collections import Counter
 from pathlib import Path
@@ -25,10 +26,21 @@ from run_guard import (DEFAULT_OUT_DIR, baseline_files, check_template, file_ide
                        read_latest, skip_reason)
 
 
-def compare(records: list[dict], generator, n: int) -> tuple[list[dict], Counter]:
-    """Regenerate the first n guardable records and compare with the saved Config 1 answers."""
+def first_difference(a: str, b: str) -> int | None:
+    """Index of the first differing character, or None if the texts are identical."""
+    if a == b:
+        return None
+    return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+
+
+def compare(records: list[dict], generator, n: int, sample: str = "first",
+            seed: int = 0) -> tuple[list[dict], Counter]:
+    """Regenerate n guardable records (the first n, or a seeded random sample) and compare
+    with the saved Config 1 answers."""
     rows, stats = [], Counter()
-    for r in [r for r in records if skip_reason(r) is None][:n]:
+    pool = [r for r in records if skip_reason(r) is None]
+    picked = pool[:n] if sample == "first" else random.Random(seed).sample(pool, min(n, len(pool)))
+    for r in picked:
         saved = r["final"]
         new = generator.generate(saved["prompt"], saved.get("system_prompt"), saved["settings"])
         old_answer = (saved.get("parsed_answer") or {}).get("answer", "")
@@ -39,7 +51,11 @@ def compare(records: list[dict], generator, n: int) -> tuple[list[dict], Counter
                "same_answer": new_answer.strip() == old_answer.strip(),
                "same_finish": new.get("finish_reason") == saved.get("finish_reason"),
                "saved_answer": old_answer, "new_answer": new_answer,
-               "saved_tokens": saved.get("output_tokens"), "new_tokens": new.get("output_tokens")}
+               "saved_tokens": saved.get("output_tokens"), "new_tokens": new.get("output_tokens"),
+               # cache_hit: the baseline replayed this answer from an earlier run's cache
+               "saved_cache_hit": bool(saved.get("cache_hit")),
+               "first_difference": first_difference(saved.get("text") or "", new.get("text") or ""),
+               "saved_text": saved.get("text"), "new_text": new.get("text")}
         rows.append(row)
         stats["n"] += 1
         for key in ("same_text", "same_answer", "same_finish"):
@@ -53,6 +69,9 @@ def main(argv=None) -> None:
     parser.add_argument("--config", required=True, help="the Config 1 run's config.yaml")
     parser.add_argument("--models", nargs="*")
     parser.add_argument("--n", type=int, default=10)
+    parser.add_argument("--sample", choices=["first", "random"], default="first",
+                        help="the first n guardable questions, or a seeded random sample")
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out-dir", default=DEFAULT_OUT_DIR)
     args = parser.parse_args(argv)
 
@@ -66,7 +85,7 @@ def main(argv=None) -> None:
         generator = TeamGenerator(args.config, family)
         try:
             check_template(records, generator)
-            rows, stats = compare(records, generator, args.n)
+            rows, stats = compare(records, generator, args.n, args.sample, args.seed)
         finally:
             generator.close()
         out = Path(args.out_dir) / "alignment" / family / f"{cohort}.jsonl"
@@ -77,7 +96,16 @@ def main(argv=None) -> None:
                 print(f"  {r['example_id'][:12]} {str(r['task']):16s} GENERATION {r['status']}: {r['error']}")
                 continue
             mark = "same" if r["same_text"] else ("same answer" if r["same_answer"] else "DIFFERENT")
-            print(f"  {r['example_id'][:12]} {str(r['task']):16s} {mark:11s} saved={r['saved_answer'][:40]!r} new={r['new_answer'][:40]!r}")
+            if not r["same_text"]:
+                mark += f" @{r['first_difference']}/{len(r['saved_text'] or '')}"
+            mark += " [cached]" if r["saved_cache_hit"] else ""
+            print(f"  {r['example_id'][:12]} {str(r['task']):16s} {mark:26s} saved={r['saved_answer'][:40]!r} new={r['new_answer'][:40]!r}")
+        for cached in (True, False):
+            part = [r for r in rows if r["status"] == "ok" and r["saved_cache_hit"] == cached]
+            if part:
+                print(f"  {'cached' if cached else 'fresh':6s} baseline answers: identical text "
+                      f"{sum(r['same_text'] for r in part)}/{len(part)}, identical answer "
+                      f"{sum(r['same_answer'] for r in part)}/{len(part)}")
         n = max(stats["n"], 1)
         print(f"{family}/{cohort}: identical text {stats['same_text']}/{stats['n']}, "
               f"identical answer {stats['same_answer']}/{stats['n']}, same finish {stats['same_finish']}/{stats['n']} "

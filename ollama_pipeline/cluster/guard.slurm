@@ -31,7 +31,7 @@
 #                 replaced by the task's model (qwen, phi, llama).
 # CLUSTER_CONFIG  config written by cluster/cluster_config.py (align and full).
 # OUT_DIR         default outputs/external.   LIMIT  first N questions (dry-run, full).
-# N               questions per model for align (default 10).
+# N               questions per model for align (default 10). SAMPLE=random picks them at random (SEED).
 # GUARD_PYTHON    default ~/venvs/guard595/bin/python.   CUDA_MODULE  default cuda/12.8.2.
 # GCC_MODULE      gcc module llama-server was built with, if <server dir>/runtime_modules is missing.
 set -euo pipefail
@@ -94,7 +94,8 @@ case "$MODE" in
             --out-dir "$OUT_DIR" --dry-run "${limit[@]}" ;;
     align)
         "$GUARD_PYTHON" tests/check_alignment.py --baseline-root "$BASELINE_ROOT" \
-            --config "$CLUSTER_CONFIG" --models "$family" --n "${N:-10}" --out-dir "$OUT_DIR" ;;
+            --config "$CLUSTER_CONFIG" --models "$family" --n "${N:-10}" --out-dir "$OUT_DIR" \
+            --sample "${SAMPLE:-first}" --seed "${SEED:-0}" ;;
     full)
         "$GUARD_PYTHON" run_guard.py --baseline-root "$BASELINE_ROOT" --config "$CLUSTER_CONFIG" \
             --models "$family" --out-dir "$OUT_DIR" "${limit[@]}" ;;

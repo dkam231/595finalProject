@@ -34,6 +34,7 @@ def compare(records: list[dict], generator, n: int) -> tuple[list[dict], Counter
         old_answer = (saved.get("parsed_answer") or {}).get("answer", "")
         new_answer = (new.get("parsed_answer") or {}).get("answer", "")
         row = {"example_id": r["example_id"], "task": r.get("task"), "status": new.get("status"),
+               "error": new.get("error"),
                "same_text": new.get("text") == saved.get("text"),
                "same_answer": new_answer.strip() == old_answer.strip(),
                "same_finish": new.get("finish_reason") == saved.get("finish_reason"),
@@ -72,6 +73,9 @@ def main(argv=None) -> None:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
         for r in rows:
+            if r["status"] != "ok":
+                print(f"  {r['example_id'][:12]} {str(r['task']):16s} GENERATION {r['status']}: {r['error']}")
+                continue
             mark = "same" if r["same_text"] else ("same answer" if r["same_answer"] else "DIFFERENT")
             print(f"  {r['example_id'][:12]} {str(r['task']):16s} {mark:11s} saved={r['saved_answer'][:40]!r} new={r['new_answer'][:40]!r}")
         n = max(stats["n"], 1)

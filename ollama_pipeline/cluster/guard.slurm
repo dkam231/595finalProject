@@ -33,6 +33,7 @@
 # OUT_DIR         default outputs/external.   LIMIT  first N questions (dry-run, full).
 # N               questions per model for align (default 10).
 # GUARD_PYTHON    default ~/venvs/guard595/bin/python.   CUDA_MODULE  default cuda/12.8.2.
+# GCC_MODULE      gcc module llama-server was built with, if <server dir>/runtime_modules is missing.
 set -euo pipefail
 
 MODE="${MODE:-full}"
@@ -65,6 +66,17 @@ fi
 # The venv's python needs the Python module it was built with (cluster/setup_env.sh saved its name).
 py_module_file="$(dirname -- "$(dirname -- "$GUARD_PYTHON")")/python_module"
 [[ -s "$py_module_file" ]] && module load "$(cat "$py_module_file")"
+if [[ "$MODE" != dry-run ]]; then
+    # llama-server needs the libstdc++ of the gcc it was built with (build_llama_server.sh saved the module).
+    server="$("$GUARD_PYTHON" -c 'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["models"]["gguf"]["server_path"])' "$CLUSTER_CONFIG")"
+    runtime="$(dirname -- "$server")/runtime_modules"
+    if [[ -s "$runtime" ]]; then
+        while read -r m; do [[ -n "$m" ]] && module load "$m"; done < "$runtime"
+    elif [[ -n "${GCC_MODULE:-}" ]]; then
+        module load "$GCC_MODULE"
+    fi
+    "$server" --version 2>&1 | tail -2
+fi
 export PYTHONUNBUFFERED=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
 

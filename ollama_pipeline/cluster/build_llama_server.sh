@@ -38,4 +38,7 @@ cmake -S "$SRC" -B "$SRC/$BUILD" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
 cmake --build "$SRC/$BUILD" --target llama-server -j "$JOBS"
 
 "$SRC/$BUILD/bin/llama-server" --version
+# llama-server needs the compiler's libstdc++ at run time: guard.slurm loads the modules saved here.
+module -t list 2>&1 | grep -E '^gcc[^/]*/' > "$SRC/$BUILD/bin/runtime_modules" || true
+echo "Run-time modules: $(cat "$SRC/$BUILD/bin/runtime_modules")"
 echo "llama-server: $SRC/$BUILD/bin/llama-server"

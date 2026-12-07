@@ -13,7 +13,7 @@
 # ```
 #
 # `FIN_RUN=<folder under artifacts/runs>` selects another run; the default is
-# `calcrules-full-SjCv7juX`.
+# `aggdirect-full-Db7xrzM5`.
 #
 # **Setup.** Three small open models (Qwen3.5-4B with thinking off, Phi-4-mini-instruct,
 # Llama-3.2-3B-Instruct) run as GGUF checkpoints on llama.cpp with greedy decoding and up
@@ -21,9 +21,12 @@
 # label (FinancialTable, StockPrice, ...) is withheld: prompts never see it, and retrieval
 # sees at most a type predicted from the question text. The first code cell's output
 # states which retrieval routing and prompt rules this run used, read from its frozen
-# config. Company, period and cutoff metadata are still passed. C1 makes one call per question. C3 consults a technical,
-# a sentiment and a financial specialist (each only when evidence of its type was
-# retrieved), then makes one aggregator call.
+# config. Company, period and cutoff metadata are still passed.
+#
+# **Both C1 and C3 use retrieval-augmented generation (RAG).** They share one retrieval
+# step over financial statements, stock prices and news. C1 puts all the retrieved evidence
+# into a single model call. C3 gives each specialist the evidence for its source type and then
+# gives the aggregator the full retrieved evidence and the specialist reports.
 #
 # **Accuracy** is correct answers divided by all eligible questions, so abstentions,
 # truncated answers and ungraded answers count as wrong. Answers pass deterministic
@@ -72,7 +75,9 @@ if project.name == "notebooks":
 if not (project / "grading.py").is_file():
     raise FileNotFoundError("Set FIN_PROJECT to the 595finalProject checkout.")
 
-RUN = project / "artifacts/runs" / os.environ.get("FIN_RUN", "calcrules-full-SjCv7juX")
+AGGREGATOR_RUN = "aggdirect-full-Db7xrzM5"
+PREVIOUS_RUN = "bundles-full-g19sLgKl"
+RUN = project / "artifacts/runs" / os.environ.get("FIN_RUN", AGGREGATOR_RUN)
 GRADING = RUN / "grading"
 RUBRIC = "fintmm-judge-rubric-v2"
 VERDICTS = GRADING / "verdicts" / RUBRIC
@@ -176,8 +181,12 @@ def describe_run():
              "dividend yield), says to treat values stated in the question as given, and asks for the arithmetic"
              if experiments.get("calculation_rules") else "off")
     order = "explanation before answer" if experiments.get("explanation_first") else "answer before explanation"
-    display(Markdown(f"**This run: `{RUN.name}`**\n\n- **Retrieval:** {routing}.\n"
-                     f"- **Calculation rules:** {rules}.\n- **Output order:** {order}."))
+    retrieval_mode = config["retrieval"]["mode"]
+    aggregator = ("answers directly from the full retrieved evidence and checks specialist findings"
+                  if experiments.get("aggregator_answers_directly") else "synthesizes specialist reports using the full evidence")
+    display(Markdown(f"**This run: `{RUN.name}`**\n\n- **Shared retrieval:** `{retrieval_mode}`, {routing}.\n"
+                     f"- **Calculation rules:** {rules}.\n- **Output order:** {order}.\n"
+                     f"- **C3 aggregator:** {aggregator}."))
 
 
 describe_run()
@@ -336,6 +345,25 @@ display(Markdown("*Rules alone* counts only the answers the deterministic rules 
                  "*xVerify, no rules* lets xVerify grade every answer itself; it agrees with the rules on "
                  f"{pct((ruled.rules == ruled.xverify).mean())} of the {len(ruled):,} answers both decide "
                  "(Section 7), so it lands close to *xVerify*."))
+
+# %%
+previous_report = RUN.parent / PREVIOUS_RUN / "grading" / f"report-{RUBRIC}-{CONSENSUS}.csv"
+if RUN.name == AGGREGATOR_RUN and previous_report.is_file():
+    previous = pd.read_csv(previous_report).query("task == 'ALL'").set_index(["model", "system"])
+    comparison_rows = []
+    for model in MODELS:
+        old = previous.loc[(model, "multiagent")]
+        c1, c3 = numbers[(model, "baseline")], numbers[(model, "multiagent")]
+        assert old.eligible_n == c1["n"] == c3["n"] == eligible_questions
+        comparison_rows.append({"Model": MODEL_LABELS[model], "C1": pct(c1["consensus_low"], 2),
+                                "Previous C3": pct(old.score_lower, 2), "New C3": pct(c3["consensus_low"], 2),
+                                "C3 change (pp)": f"{100 * (c3['consensus_low'] - old.score_lower):+.2f}",
+                                "Net correct answers": f"{round(c3['consensus_low'] * c3['n']) - old.match_n:+d}"})
+    display(Markdown(f"**Effect of the C3 aggregator prompt.** Lower-bound consensus accuracy on "
+                     f"{eligible_questions:,} eligible questions per model, compared with `{PREVIOUS_RUN}`. "
+                     "The new prompt asks the aggregator to answer from all retrieved evidence and check the "
+                     "specialists' findings. C1 and the specialist calls replay from the previous run's cache."))
+    show_table(pd.DataFrame(comparison_rows), "aggregator_prompt_comparison", "Model")
 
 # %% [markdown]
 # **Correct out of questions answered.** The table above divides by every eligible question,
@@ -797,12 +825,11 @@ for first, n in (("match", 5), ("mismatch", 3)):
 # %% [markdown]
 # ## 8. Caveats
 #
-# - **One run at a time.** The runs build on each other: `notask-full-y6wzt4qr` (no task
-#   label), then `taskclf-full-4jjdhaa8` (adds retrieval routed by a predicted question type),
-#   then `calcrules-full-SjCv7juX` (adds the calculation rules). These three share models,
-#   settings and questions, so they can be paired by question, but this notebook does not
-#   compare them. Notebooks built for earlier runs are archived under
-#   `artifacts/analysis/final-<run>/`.
+# - **Run sequence.** `notask-full-y6wzt4qr` removes the task label, `taskclf-full-4jjdhaa8`
+#   adds retrieval routing from the question text, `calcrules-full-SjCv7juX` adds calculation
+#   rules, `bundles-full-g19sLgKl` adds related financial rows, and `aggdirect-full-Db7xrzM5`
+#   changes the C3 aggregator prompt. Section 2 compares the last two runs' headline accuracy.
+#   The paired analyses compare C1 and C3 within the selected run.
 # - **Not comparable with the first full run.** `routing-full-bw4trdi4` (archived under
 #   `artifacts/analysis/final-routing-full-bw4trdi4/`) showed the task label to retrieval and
 #   prompts, ran Qwen with thinking on and used Phi-4-mini-reasoning, so differences from it

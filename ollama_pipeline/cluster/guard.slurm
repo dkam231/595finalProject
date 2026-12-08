@@ -8,7 +8,7 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --mem=32G
 #SBATCH --gres=gpu:1
-#SBATCH --time=08:00:00
+#SBATCH --time=04:00:00
 #SBATCH --array=0-2
 #SBATCH --open-mode=append
 #SBATCH --output=cluster/logs/%x-%A_%a.out
@@ -23,7 +23,10 @@
 # One model only: add --array=1 (phi). A rerun of MODE=full resumes where it stopped.
 #
 # MODE            dry-run (detection only, no llama-server) | align (regenerate N baseline
-#                 answers and compare) | full (Config 2). Default: full.
+#                 answers and compare) | full (Config 2) | grade-check (regrade N C1 answers with
+#                 our judge and xVerify, compare with the export) | grade (grade the guard results;
+#                 submit with --array=0, it grades every model). Default: full.
+# VERIFIER_PATH   xVerify GGUF for grade/grade-check (default: the path prepare_xverify.sh writes).
 # RUN_ROOT        the final run folder, e.g. artifacts/runs/calcrules-full-SjCv7juX: each model's
 #                 results are found at all-array-*/<family>/run_0001/results.
 # BASELINE_ROOT   instead of RUN_ROOT: the unpacked export zip (records/<family>/C1.jsonl), or a
@@ -43,6 +46,7 @@ family="${FAMILY:-${families[${SLURM_ARRAY_TASK_ID:-0}]}}"
 OUT_DIR="${OUT_DIR:-outputs/external}"
 GUARD_PYTHON="${GUARD_PYTHON:-$HOME/venvs/guard595/bin/python}"
 CUDA_MODULE="${CUDA_MODULE-cuda/12.8.2}"
+VERIFIER_PATH="${VERIFIER_PATH:-$HOME/models/verifiers/xVerify-3B-Ib/gguf/xVerify-3B-Ib-Q8_0.gguf}"
 cd -- "${SLURM_SUBMIT_DIR:-$PWD}"
 if [[ -n "${RUN_ROOT:-}" ]]; then
     shopt -s nullglob
@@ -114,7 +118,13 @@ case "$MODE" in
     full)
         "$GUARD_PYTHON" run_guard.py --baseline-root "$BASELINE_ROOT" --config "$CLUSTER_CONFIG" \
             --models "$family" --out-dir "$OUT_DIR" "${limit[@]}" ;;
+    grade-check)
+        "$GUARD_PYTHON" grade_guard.py --export "$BASELINE_ROOT" --config "$CLUSTER_CONFIG" \
+            --verifier-path "$VERIFIER_PATH" --check "${N:-30}" --out-dir "$OUT_DIR" ;;
+    grade)
+        "$GUARD_PYTHON" grade_guard.py --guard-root "$OUT_DIR" --export "$BASELINE_ROOT" --config "$CLUSTER_CONFIG" \
+            --verifier-path "$VERIFIER_PATH" --out-dir "$OUT_DIR" ;;
     *)
-        echo "MODE must be dry-run, align or full (got $MODE)" >&2; exit 2 ;;
+        echo "MODE must be dry-run, align, full, grade-check or grade (got $MODE)" >&2; exit 2 ;;
 esac
 echo "== $(date -Is) done"

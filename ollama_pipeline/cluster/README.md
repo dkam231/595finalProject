@@ -20,7 +20,8 @@ A 131K context does not fit an 8 GB laptop GPU, so these retries run on the clus
 | `build_llama_server.sh` | builds llama-server at the baseline's version (b9148) for the A40 |
 | `fetch_gguf.sh` | downloads one GGUF from Hugging Face and checks its SHA256 |
 | `cluster_config.py` | copies the baseline config, changing only paths (models, checkpoints, llama-server, logs) |
-| `guard.slurm` | `MODE=dry-run` / `align` / `full`, array 0-2 = qwen, phi, llama |
+| `guard.slurm` | `MODE=dry-run` / `align` / `full` (array 0-2 = qwen, phi, llama), `grade-check` / `grade` |
+| `prepare_xverify.sh` | xVerify-3B-Ib converted to Q8_0 GGUF with the baseline's llama.cpp, the grader the baseline used |
 
 Everything that affects generation (context size, template options, temperature, token budget,
 prompts) comes from the baseline itself: its config and the prompt, system prompt and settings
@@ -88,3 +89,22 @@ sbatch --export=ALL,MODE=full,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C cluster/guard.s
   results, ready to sit next to `results/baseline/` for `grading.py` (which must also read `guard`).
 - The account `cse595f26_class` and `--qos=class` are set in `guard.slurm`; change them with
   `sbatch --account=... --qos=...` if needed.
+
+## Grading (accuracy, as the baseline was graded)
+
+`grade_guard.py` copies the export's three C1 verdicts (`qwen_judge`, `xverify`, `consensus`) for every
+guard answer that is the C1 answer, and grades only the answers the guard changed, with root
+`grading.py` and the same graders (Qwen3.5-4B judge with thinking off; xVerify-3B-Ib Q8_0).
+`--time` is 4 hours on `cse595f26_class`.
+
+```bash
+bash cluster/prepare_xverify.sh                       # once, login node
+# Do our graders grade like the baseline's? Regrades 30 C1 answers per model and grader.
+sbatch --array=0 --export=ALL,MODE=grade-check,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C --time=01:00:00 cluster/guard.slurm
+# After the full runs: grade the changed answers, write outputs/external/grading/
+sbatch --array=0 --export=ALL,MODE=grade,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C cluster/guard.slurm
+```
+
+`outputs/external/grading/summary.csv` has, per model and grader, C1 and guard accuracy (matches over
+the 4,439 eligible questions; `high` counts needs_review as right) and how many answers the guard
+fixed and broke.

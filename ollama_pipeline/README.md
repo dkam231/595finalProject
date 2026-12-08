@@ -388,6 +388,8 @@ Count these cases (`guard.answer_changed` with a refusal as final) against the g
 
 ### 5.2 Config 2 on the root pipeline (`run_guard.py`)
 
+**Results of the full run:** [outputs/results/GUARD_FULL_RUN.md](outputs/results/GUARD_FULL_RUN.md).
+
 The final experiments use the root code's Config 1 (retrieved evidence, llama-server, run by a
 teammate). `run_guard.py` adds Config 2 on top of those results; it never reruns Config 1.
 

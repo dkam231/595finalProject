@@ -112,6 +112,16 @@ def run_tests():
           all(r[n]["c1_match"] == "2" and r[n]["guard_match"] == "2" and r[n]["fixed"] == "1" and r[n]["broken"] == "1"
               for n in gg.GRADERS))
 
+    for name in gg.GRADERS:
+        report = list(__import__("csv").DictReader(open(out / f"grading/report-{name}.csv")))
+        overall = {row["system"]: row for row in report if row["task"] == "ALL"}
+        check(f"report-{name}: C1 and guard rows",
+              set(overall) == {"baseline", "guard"} and overall["guard"]["eligible_n"] == "5"
+              and "strict_score" not in report[0])
+        check(f"report-{name}: guard has 1 abstention, C1 none",
+              overall["guard"]["outcome_abstained_n"] == "1" and overall["baseline"]["outcome_abstained_n"] == "0")
+    check("guard responses written", len(open(out / "grading/qwen/responses.jsonl").readlines()) == len(guard))
+
     width = max(len(n) for n, _ in checks)
     for name, ok in checks:
         print(f"{'OK ' if ok else 'BAD'} {name:{width}}")

@@ -16,7 +16,12 @@ guard changed are graded here, with root grading.py's own functions and the same
     python grade_guard.py ... --check 30      # first: regrade 30 C1 answers per grader, compare with the export
 
 Writes <out-dir>/grading/<family>/{qwen_judge,xverify,consensus}.jsonl (one verdict per guard record,
-keyed by its response_id) and <out-dir>/grading/summary.csv (C1 vs guard accuracy per model and grader).
+keyed by its response_id) and <family>/responses.jsonl (the guard's frozen answers);
+<out-dir>/grading/summary.csv (C1 vs guard accuracy per model and grader, fixed and broken answers);
+<out-dir>/grading/report-<grader>.csv: the baseline's own report (grading.summarize) for C1 and guard
+side by side, per model and task: accuracy, outcomes (answered / abstained / truncated ...), parse
+repairs and the score without the benchmark items flagged in annotations/item_flags.json. Its
+strict-score columns (the old exact-match grades) are left out: the export does not hold them.
 --check writes <out-dir>/grading_check/<family>.jsonl.
 """
 from __future__ import annotations
@@ -164,6 +169,35 @@ def summary_rows(model: str, records: list[dict], final: dict, data: dict, n_cha
     return rows
 
 
+STRICT_COLUMNS = ("strict_correct_n", "strict_score")      # the old exact-match grades: not in the export
+
+
+def report_rows(G, model: str, records: list[dict], final: dict, data: dict, flags: dict) -> dict:
+    """The baseline's own report (grading.summarize), for C1 and guard side by side, per grader:
+    accuracy (low/high), outcomes, by task, and the score without the flagged benchmark items."""
+    c1_records = [r for (m, _), r in data["c1"].items() if m == model]
+    out = {}
+    for name in GRADERS:
+        rows = (G.summarize(c1_records, list(data["verdicts"][name].values()), {}, flags)
+                + G.summarize(records, list(final[name].values()), {}, flags))
+        out[name] = [{k: v for k, v in row.items() if k not in STRICT_COLUMNS} for row in rows]
+    return out
+
+
+def load_flags() -> dict:
+    """annotations/item_flags.json: benchmark items flagged as defective (the report's unflagged score)."""
+    path = Path(__file__).resolve().parent.parent / "annotations" / "item_flags.json"
+    return json.loads(path.read_text(encoding="utf-8")).get("items", {}) if path.exists() else {}
+
+
+def write_csv(path: Path, rows: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
 def write_jsonl(path: Path, rows) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -279,22 +313,24 @@ def main(argv=None) -> None:
         finally:
             verifier.close()
 
-    # 3. Write one verdict per guard record and the summary.
-    rows = []
+    # 3. Write one verdict per guard record, the guard's frozen responses, the summary and the reports.
+    rows, reports, flags = [], {name: [] for name in GRADERS}, load_flags()
+    grading_dir = Path(args.out_dir) / "grading"
     for fam, (path, records, reused, changed) in plan.items():
         new = {"qwen_judge": first.get(fam, []), "consensus": second.get(fam, []) if todo else [],
                "xverify": every.get(fam, []) if todo else []}
         final = {name: {**reused[name], **{v["response_id"]: v for v in new[name]}} for name in GRADERS}
         for name in GRADERS:
-            write_jsonl(Path(args.out_dir) / "grading" / fam / f"{name}.jsonl",
+            write_jsonl(grading_dir / fam / f"{name}.jsonl",
                         (final[name][r["response_id"]] for r in records if r["response_id"] in final[name]))
+        write_jsonl(grading_dir / fam / "responses.jsonl", records)
         rows += summary_rows(fam, records, final, data, len(changed))
-    out = Path(args.out_dir) / "grading" / "summary.csv"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+        for name, part in report_rows(G, fam, records, final, data, flags).items():
+            reports[name] += part
+    out = grading_dir / "summary.csv"
+    write_csv(out, rows)
+    for name, part in reports.items():
+        write_csv(grading_dir / f"report-{name}.csv", part)
     for r in rows:
         print(f"{r['model']:5s} {r['grader']:10s} n={r['eligible_n']} C1 {r['c1_low']:.3f} -> guard {r['guard_low']:.3f}"
               f"  (fixed {r['fixed']}, broken {r['broken']}, changed {r['changed_n']})")

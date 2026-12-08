@@ -84,8 +84,11 @@ class FakeGenerator:
         if isinstance(reply, Exception):
             return {"status": "error", "error": f"{type(reply).__name__}: {reply}", "text": "",
                     "parsed_answer": parse_answer(""), "input_tokens": None, "output_tokens": None}
-        g = generation(json.dumps({"answer": reply, "explanation": "From the evidence.", "evidence_ids": ["financial-1"]}),
-                       tokens=(150, 30))
+        if isinstance(reply, dict):                       # raw output, e.g. cut off at the token limit
+            g = generation(reply["text"], reply.get("finish", "stop"), tokens=(150, 30))
+        else:
+            g = generation(json.dumps({"answer": reply, "explanation": "From the evidence.",
+                                       "evidence_ids": ["financial-1"]}), tokens=(150, 30))
         g.update(prompt=prompt, system_prompt=system_prompt, settings=settings)
         return g
 
@@ -168,6 +171,40 @@ def run_tests():
     latest = {r["example_id"]: r for r in run_guard.read_latest(torn_path)}
     check("torn last line: next record kept, torn one skipped",
           set(latest) == {"q_before", "q_after"})
+
+    # Unusable retries: cut off at the token limit, or not JSON when attempt 1 was.
+    tmp2 = Path(tempfile.mkdtemp())
+    ev2 = [doc(1, "Net income = 683000000 USD"), doc(2, "Net income = 734000000 USD")]
+    recs2 = [record("q_cut", "How did net income change?", "51000000 USD", "Difference.", ev2),
+             record("q_plain", "How did net income change?", "51000000 USD", "Difference.", ev2)]
+    p2 = tmp2 / "root" / "baseline" / "qwen" / "c0ffee.jsonl"
+    p2.parent.mkdir(parents=True)
+    p2.write_text("\n".join(json.dumps(r) for r in recs2) + "\n", encoding="utf-8")
+    gen3 = FakeGenerator({"q_cut": [{"text": '{"answer": "Increased", "explanation": "From 683', "finish": "length"},
+                                    "Increased from 683000000 to 734000000 USD"],
+                          "q_plain": [{"text": "Increased."}, {"text": "It increased."}]})
+    run_guard.process_file(p2, args_for(tmp2), gen3, fake_detect, "fake-detector")
+    o2 = {r["example_id"]: r for r in run_guard.read_latest(tmp2 / "out" / "guard" / "qwen" / "c0ffee.jsonl")}
+    gc, gp = o2["q_cut"]["guard"], o2["q_plain"]["guard"]
+    check("truncated retry does not pass; the next retry does",
+          o2["q_cut"]["generations"][1]["invalid_retry"] == "truncated" and gc["final_attempt"] == 3
+          and gc["stop_reason"] == "passed" and gc["invalid_retries"] == 1)
+    check("non-JSON retries never replace a JSON attempt 1",
+          gp["final_attempt"] == 1 and gp["stop_reason"] == "max_retries" and gp["invalid_retries"] == 2
+          and not gp["answer_changed"])
+
+    # Records made before the rule: an accepted truncated retry is dropped so a resumed run redoes it.
+    old = json.loads(json.dumps(o2["q_cut"]))
+    old["generations"] = old["generations"][:2]
+    old["final"] = old["generations"][1]
+    old["generations"][1].pop("invalid_retry")
+    old["guard"].update(final_attempt=2, answer_changed=True)
+    p3 = tmp2 / "old.jsonl"
+    run_guard.append(p3, old)
+    run_guard.append(p3, o2["q_plain"])
+    dropped = run_guard.drop_invalid(p3)
+    check("drop_invalid removes only accepted unusable retries",
+          dropped == ["q_cut"] and [r["example_id"] for r in run_guard.read_latest(p3)] == ["q_plain"])
 
     # Settings guard and template check.
     try:

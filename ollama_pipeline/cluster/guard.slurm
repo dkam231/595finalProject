@@ -36,6 +36,8 @@
 # OUT_DIR         default outputs/external.   LIMIT  first N questions (dry-run, full).
 # N               questions per model for align (default 10). SAMPLE=random picks them at random (SEED).
 # GUARD_PYTHON    default ~/venvs/guard595/bin/python.   CUDA_MODULE  default cuda/12.8.2.
+# REDO_INVALID    full: set to 1 to first redo the answers an unusable retry replaced (run_guard.py
+#                 --redo-invalid-retries; for files written before that rule).
 # USE_MPS         1 (default): run an MPS daemon so LettuceDetect and llama-server share the GPU.
 # GCC_MODULE      gcc module llama-server was built with, if <server dir>/runtime_modules is missing.
 set -euo pipefail
@@ -117,7 +119,7 @@ case "$MODE" in
             --sample "${SAMPLE:-first}" --seed "${SEED:-0}" ;;
     full)
         "$GUARD_PYTHON" run_guard.py --baseline-root "$BASELINE_ROOT" --config "$CLUSTER_CONFIG" \
-            --models "$family" --out-dir "$OUT_DIR" "${limit[@]}" ;;
+            --models "$family" --out-dir "$OUT_DIR" "${limit[@]}" ${REDO_INVALID:+--redo-invalid-retries} ;;
     grade-check)
         "$GUARD_PYTHON" grade_guard.py --export "$BASELINE_ROOT" --config "$CLUSTER_CONFIG" \
             --verifier-path "$VERIFIER_PATH" --check "${N:-30}" --out-dir "$OUT_DIR" ;;

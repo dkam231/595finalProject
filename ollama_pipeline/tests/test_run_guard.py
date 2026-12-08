@@ -60,6 +60,8 @@ def record(qid, question, answer, explanation, evidence, *, status="ok", source=
 
 
 def fake_detect(passages, question, answer, min_confidence=0.5, normalize=False):
+    if "LOOP" in answer:                       # LettuceDetect on an answer longer than its input limit
+        raise Exception("Truncation error: Sequence to truncate too short to respect the provided max_length")
     f = globals()["normalize"] if normalize else (lambda t: t)
     source = f(" ".join(passages) + " " + question)
     spans = [{"text": n, "confidence": 0.99} for n in (x.strip(".,") for x in NUM.findall(f(answer)))
@@ -176,13 +178,15 @@ def run_tests():
     tmp2 = Path(tempfile.mkdtemp())
     ev2 = [doc(1, "Net income = 683000000 USD"), doc(2, "Net income = 734000000 USD")]
     recs2 = [record("q_cut", "How did net income change?", "51000000 USD", "Difference.", ev2),
-             record("q_plain", "How did net income change?", "51000000 USD", "Difference.", ev2)]
+             record("q_plain", "How did net income change?", "51000000 USD", "Difference.", ev2),
+             record("q_loop", "How did net income change?", "51000000 USD", "Difference.", ev2)]
     p2 = tmp2 / "root" / "baseline" / "qwen" / "c0ffee.jsonl"
     p2.parent.mkdir(parents=True)
     p2.write_text("\n".join(json.dumps(r) for r in recs2) + "\n", encoding="utf-8")
     gen3 = FakeGenerator({"q_cut": [{"text": '{"answer": "Increased", "explanation": "From 683', "finish": "length"},
                                     "Increased from 683000000 to 734000000 USD"],
-                          "q_plain": [{"text": "Increased."}, {"text": "It increased."}]})
+                          "q_plain": [{"text": "Increased."}, {"text": "It increased."}],
+                          "q_loop": ["LOOP LOOP LOOP", "Increased from 683000000 to 734000000 USD"]})
     run_guard.process_file(p2, args_for(tmp2), gen3, fake_detect, "fake-detector")
     o2 = {r["example_id"]: r for r in run_guard.read_latest(tmp2 / "out" / "guard" / "qwen" / "c0ffee.jsonl")}
     gc, gp = o2["q_cut"]["guard"], o2["q_plain"]["guard"]
@@ -192,6 +196,11 @@ def run_tests():
     check("non-JSON retries never replace a JSON attempt 1",
           gp["final_attempt"] == 1 and gp["stop_reason"] == "max_retries" and gp["invalid_retries"] == 2
           and not gp["answer_changed"])
+
+    gl = o2["q_loop"]
+    check("answer too long for the detector: not an error, does not pass, next retry does",
+          gl["status"] == "ok" and gl["generations"][1]["invalid_retry"] == "too_long_to_check"
+          and gl["generations"][1]["detection"]["needs_retry"] and gl["guard"]["final_attempt"] == 3)
 
     # Records made before the rule: an accepted truncated retry is dropped so a resumed run redoes it.
     old = json.loads(json.dumps(o2["q_cut"]))

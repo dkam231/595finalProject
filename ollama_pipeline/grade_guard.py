@@ -38,6 +38,10 @@ from run_guard import DEFAULT_OUT_DIR, read_latest
 from team_llm import _root_module
 
 GRADERS = ("qwen_judge", "xverify", "consensus")
+# xVerify-3B-Ib (Qwen2.5-3B) was trained with a 32,768-token context. Given the generators' 131,072,
+# llama-server caps the slot at 32,768 and the root client then refuses the smaller context, so no
+# verifier call is ever made. Its prompts are under 1,000 tokens and it writes at most 16.
+VERIFIER_CTX = 32768
 
 
 # ---------------------------------------------------------------- the baseline export
@@ -92,9 +96,10 @@ def load_judge(config: Path):
     return G.LocalModelJudge(llm, checkpoint, 1024, cfg["project"]["seed"])
 
 
-def load_verifier(config: Path, verifier_path: Path):
+def load_verifier(config: Path, verifier_path: Path, n_ctx: int = VERIFIER_CTX):
     G = _root_module("grading")
     models, cfg = _config(config)
+    cfg["models"]["gguf"]["n_ctx"] = min(cfg["models"]["gguf"]["n_ctx"], n_ctx)
     cfg["models"].setdefault("checkpoints", {})["xverify"] = str(Path(verifier_path).expanduser().resolve())
     checkpoint = models.resolve_checkpoint(cfg, "xverify")
     return G.LocalVerifier(models.LocalLLM(checkpoint, cfg, cache=False), checkpoint, seed=cfg["project"]["seed"])

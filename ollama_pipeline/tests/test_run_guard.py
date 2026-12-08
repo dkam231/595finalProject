@@ -159,6 +159,16 @@ def run_tests():
     redone = {re.search(r'"id": "([^"]+)"', c[0]).group(1) for c in gen2.calls}
     check("resume: only the failed question is redone", redone == {"q_err"} and out["q_err"]["status"] == "ok")
 
+    # A job killed mid-write leaves a torn last line: the next record must not be glued to it.
+    torn_path = tmp / "torn.jsonl"
+    run_guard.append(torn_path, {"example_id": "q_before", "status": "ok"})
+    with open(torn_path, "a", encoding="utf-8") as f:
+        f.write('{"example_id": "q_torn", "status": "o')
+    run_guard.append(torn_path, {"example_id": "q_after", "status": "ok"})
+    latest = {r["example_id"]: r for r in run_guard.read_latest(torn_path)}
+    check("torn last line: next record kept, torn one skipped",
+          set(latest) == {"q_before", "q_after"})
+
     # Settings guard and template check.
     try:
         run_guard.process_file(path, args_for(tmp, max_retries=1), FakeGenerator({}), fake_detect, "fake-detector")

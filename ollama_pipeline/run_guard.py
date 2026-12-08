@@ -71,9 +71,13 @@ def read_latest(path: Path) -> list[dict]:
 
 
 def append(path: Path, record: dict) -> None:
+    """Append one record. A job killed at its time limit can leave a last line without its newline;
+    a new line then starts on its own instead of being glued to (and lost with) the torn one."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    with open(path, "ab+") as f:
+        f.seek(0, 2)
+        torn = f.tell() > 0 and (f.seek(-1, 2), f.read(1))[1] != b"\n"
+        f.write((("\n" if torn else "") + json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
 # ---------------------------------------------------------------- guard steps

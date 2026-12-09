@@ -24,7 +24,7 @@ and raw grader outputs on 90 of 90 answers each (30 per model) and passed `gradi
 cases (10/10, 13/13). `grading.summarize` on the exported C1 verdicts reproduces the team's report
 exactly (54 rows).
 
-## 2. Detector flags (dry run, attempt 1 only)
+## 2. Detector flags (attempt 1)
 
 | | Qwen | Phi | Llama |
 | --- | --- | --- | --- |
@@ -32,10 +32,25 @@ exactly (54 rows).
 | Flagged (retried) | 2,379 (56%) | 1,735 (41%) | 2,049 (49%) |
 | xVerify accuracy of answered C1 answers: flagged vs not flagged | 47.6% vs 73.7% | 41.0% vs 54.7% | 40.8% vs 57.2% |
 
-Flags carry signal: flagged answers are much less often correct. But 85-89% of flagged answered
+Flags carry some signal: flagged answers are less often correct. But 85-89% of flagged answered
 spans contain a number, mostly computed values (ratios, differences) or rounded figures that appear
 nowhere in the evidence; number normalization cannot match those (n2's K/M/B suffixes changed 10 flags).
 The accuracy split above is from the dry run before n2 and the no-evidence skip.
+
+**As a detector of wrong answers** (attempt-1 flags on C1's answered answers graded correct or wrong
+by consensus; grader disagreements left out; AUROC ranks answers by their highest span confidence):
+
+| | Qwen | Phi | Llama |
+| --- | ---: | ---: | ---: |
+| Answers | 3,004 | 2,754 | 2,185 |
+| Share wrong (precision of a random flag) | 0.354 | 0.431 | 0.487 |
+| Flag rate | 0.528 | 0.429 | 0.593 |
+| Precision | 0.474 | 0.499 | 0.563 |
+| Recall | 0.707 | 0.497 | 0.685 |
+| F1 | 0.567 | 0.498 | 0.618 |
+| AUROC | 0.653 | 0.560 | 0.590 |
+
+The detector is only modestly better than chance on this benchmark, and for Phi close to chance.
 
 ## 3. Overall results (consensus grader)
 
@@ -83,15 +98,58 @@ Questions in a state only under C1 vs only under the policy.
 | review -> correct | 5 | 5 | 4 |
 | correct or review -> wrong | 10 | 56 | 10 |
 
-### Wrong answers cost more than abstentions
+### Selective-answering metrics
 
-Score +1 per correct and -1 per wrong answer, 0 per abstention or review (our summary, not a team metric):
+*Coverage* = answered / eligible; *risk* = wrong / answered;
+phi_c = (correct - c * wrong) / eligible, where c is how much worse a wrong answer is than no answer
+(abstentions and grader disagreements score 0). This is the effective-reliability score used for
+models that may abstain (Whitehead et al., 2022, "Reliable Visual Question Answering: Abstain Rather
+Than Answer Incorrectly").
 
-| Model | C1 | C2 | keep_answer |
+| Model | System | Coverage | Accuracy (low-high) | Selective accuracy | Risk | phi_0.5 | phi_1 | phi_2 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen | C1 | 0.745 | 0.437-0.505 | 0.587 | 0.322 | 0.317 | 0.197 | -0.042 |
+| | C2 | 0.687 | 0.419-0.481 | 0.610 | 0.300 | 0.316 | 0.213 | 0.006 |
+| Phi | C1 | 0.739 | 0.353-0.472 | 0.478 | 0.361 | 0.220 | 0.086 | -0.181 |
+| | C2 | 0.622 | 0.304-0.395 | 0.489 | 0.365 | 0.191 | 0.077 | -0.150 |
+| Llama | C1 | 0.556 | 0.253-0.316 | 0.454 | 0.432 | 0.133 | 0.013 | -0.227 |
+| | C2 | 0.503 | 0.234-0.290 | 0.466 | 0.424 | 0.128 | 0.021 | -0.193 |
+
+C2 - C1, paired bootstrap 95% CI over questions (2,000 resamples):
+
+| Model | Accuracy | Wrong / eligible | phi_1 |
+| --- | --- | --- | --- |
+| Qwen | -0.0178 [-0.0230, -0.0126] | -0.0333 [-0.0392, -0.0279] | **+0.0155 [+0.0072, +0.0241]** |
+| Phi | -0.0493 [-0.0556, -0.0428] | -0.0403 [-0.0482, -0.0331] | -0.0090 [-0.0194, +0.0018] |
+| Llama | -0.0180 [-0.0225, -0.0137] | -0.0264 [-0.0320, -0.0212] | **+0.0083 [+0.0014, +0.0160]** |
+
+### What the retries did
+
+| | Qwen | Phi | Llama |
 | --- | ---: | ---: | ---: |
-| Qwen | 876 | 945 | 919 |
-| Phi | 382 | 342 | 305 |
-| Llama | 56 | 93 | 58 |
+| Retried (flagged) | 2,379 | 1,735 | 2,049 |
+| A retry passed (answer replaced) | 865 (36%) | 797 (46%) | 689 (34%) |
+| No retry passed (attempt 1 kept) | 1,514 | 938 | 1,360 |
+| Mean attempts when retried | 2.76 | 2.61 | 2.76 |
+| Invalid retries: cut off / not JSON | 7 / 0 | 11 / 6 | 72 / 18 |
+| Fixed (C1 not correct -> C2 correct) | 33 | 6 | 11 |
+| Broken (C1 correct -> C2 not correct) | 112 | 225 | 91 |
+| New abstentions (C1 answered) | 258 | 521 | 235 |
+| ... that replaced a wrong answer | 125 (48%) | 232 (45%) | 119 (51%) |
+| ... that replaced a correct answer | 99 | 195 | 84 |
+
+The rest of the new abstentions replaced answers the graders disagreed on. For comparison, the share
+of wrong answers among C1's answered, graded answers is 35% (Qwen), 43% (Phi) and 49% (Llama).
+
+### Cost (per eligible question)
+
+| Model | Model calls | Output tokens | Generation s | Detection s | Seconds per correct answer |
+| --- | --- | --- | --- | ---: | --- |
+| Qwen | 1.00 -> 1.94 | 457 -> 820 | 4.00 -> 7.43 | 0.10 | 9.1 -> 18.0 |
+| Phi | 1.00 -> 1.63 | 242 -> 372 | 1.95 -> 3.00 | 0.07 | 5.5 -> 10.1 |
+| Llama | 1.00 -> 1.81 | 344 -> 645 | 2.26 -> 4.32 | 0.08 | 9.0 -> 18.8 |
+
+Generation seconds are the A40 model time of each call; C2's seconds per correct answer include detection.
 
 ## 4. By task (consensus, C2 - C1)
 
@@ -110,28 +168,35 @@ Phi loses in both (+27 and +21 wrong).
 
 ## 5. Findings
 
-1. **The detector's flags are informative.** Flagged C1 answers are correct far less often than
-   unflagged ones, for all three models.
+1. **The detector is the bottleneck.** LettuceDetect's flags separate wrong from correct C1 answers
+   only modestly (AUROC 0.65 Qwen, 0.59 Llama, 0.56 Phi). Most flagged spans are numbers, and it cannot
+   verify computed or rounded values, so correct calculations are flagged too.
 2. **Re-prompting with the flagged spans rarely corrects an answer.** Of the answers whose graded
    state changed, most became abstentions ("insufficient evidence"): Qwen 258 of 315, Phi 521 of
-   593, Llama 235 of 268. Wrong -> correct happened 27 (Qwen), 1 (Phi) and 4 (Llama) times. An
-   abstention contains no claim for the detector to flag, so it passes.
-3. **As run, C2 works as selective answering.** It removes significantly many wrong answers
-   (-148 Qwen, -179 Phi, -117 Llama) and slightly raises precision, but also removes correct answers
-   (-79, -219, -80), so accuracy drops (-1.8, -4.9, -1.8 points). With wrong answers penalized as
-   much as correct ones are rewarded, it helps Qwen and Llama and hurts Phi.
-4. **The effect sits in the numerical tasks.** FinancialTable, StockPrice and MultiPriceTable account
-   for nearly all changes; NewsSentiment is almost untouched. This matches the detector's main
-   weakness: it cannot verify computed or rounded numbers, so correct calculations are flagged too.
-5. **Keeping the answer when a retry abstains is model dependent.** It gives Qwen a small, significant
+   593, Llama 235 of 268. Fixed answers (33, 6, 11) are far fewer than broken ones (112, 225, 91).
+   An abstention contains no claim for the detector to flag, so it passes.
+3. **As run, C2 works as selective answering.** It lowers coverage and the number of wrong answers
+   (significantly for all three models) and slightly raises selective accuracy, at the cost of
+   accuracy (-1.8, -4.9, -1.8 points). If a wrong answer costs as much as a correct one gains
+   (phi_1), C2 is a significant improvement for Qwen (+1.6 points) and Llama (+0.8); for Phi the
+   difference is not significant. With wrong answers costing twice as much (phi_2), all three improve.
+4. **How well the abstentions are aimed follows the detector.** Qwen's new abstentions replaced a
+   wrong answer 48% of the time against a 35% base rate; Phi's and Llama's are close to their base
+   rates, and Phi, whose flags are closest to chance, loses the most.
+5. **The effect sits in the numerical tasks.** FinancialTable, StockPrice and MultiPriceTable account
+   for nearly all changes; NewsSentiment is almost untouched.
+6. **Keeping the answer when a retry abstains is model dependent.** It gives Qwen a small, significant
    gain on both counts (+20 correct, -23 wrong), changes nothing significant for Llama, and hurts Phi
    (+53 wrong): Phi's non-abstaining retries add calculation errors.
+7. **C2 roughly doubles the cost.** Flagged questions use 2.6-2.8 attempts on average; the detector
+   itself adds under 0.1 s per question.
 
 ## 6. Caveats
 
 - Consensus counts grader disagreements as not correct (its low end); `report-consensus.csv` also has
   the high end.
-- keep_answer is a simulation (section 3). The +1/-1 score is ours, not the team's metric.
+- keep_answer is a simulation (section 3). phi_c is not one of the team's metrics; it is computed
+  from the same verdicts.
 - The by-task results describe where C2 acts; choosing the tasks to apply C2 to from them would tune
   the method on the test questions.
 - Evidence support (HHEM) is not measured: `evaluation.py` supports it, but no HHEM checkpoint was
@@ -146,12 +211,14 @@ On Great Lakes, under `ollama_pipeline/outputs/external/` (not in git):
 | `guard/<model>/<cohort>.jsonl` | C2 records, root record format, `system: "guard"`, every attempt with its detection |
 | `grading/<model>/{qwen_judge,xverify,consensus}.jsonl`, `responses.jsonl` | One verdict per C2 record per grader; C2's frozen answers |
 | `grading/summary.csv`, `grading/report-<grader>.csv` | C1 vs C2 per model and grader; the team's report format (`grading.summarize`) for C1 and C2 |
-| `analysis/{metrics,mcnemar,transitions,by_task}.csv` | Sections 3 and 4 |
+| `analysis/{metrics,mcnemar,transitions,by_task}.csv` | Sections 3 (policies, McNemar, transitions) and 4 |
+| `analysis/{answers,deltas,detector,retries,cost}.csv` | Section 2 (detector) and section 3 (selective answering, retries, cost) |
 
 ```bash
 sbatch --export=ALL,MODE=full,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C cluster/guard.slurm                 # C2
 sbatch --array=0 --export=ALL,MODE=grade,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C cluster/guard.slurm      # grading
 python analysis/analyze_guard.py --export $B                                                         # analysis
+python analysis/c2_metrics.py --export $B                                                            # more metrics
 ```
 
 `$B` is the unpacked export, `$C` the cluster config ([cluster/README.md](../../cluster/README.md)).

@@ -233,6 +233,57 @@ def run_tests():
     check("dry run counts", stats["checked"] == 5 and stats["would retry"] == 4 and stats["skipped: truncated_attempt_1"] == 1
           and stats["skipped: no_evidence"] == 1)
 
+    # Defaults reproduce C2 as first run; records made before the v2 options count as those defaults.
+    check("default settings: claim scope, no calc check",
+          g["q_ok"]["detect_scope"] == "claim" and g["q_ok"]["calc_check"] is None
+          and "cleared_spans" not in out["q_fix"]["generations"][0]["detection"])
+    legacy = tmp / "legacy"
+    for r in run_guard.read_latest(out_path):
+        for k in run_guard.SETTING_DEFAULTS:
+            r["guard"].pop(k, None)
+        run_guard.append(legacy / "guard" / "qwen" / "c0ffee.jsonl", r)
+    try:
+        run_guard.process_file(path, args_for(tmp, out_dir=str(legacy)), FakeGenerator({}), fake_detect, "fake-detector")
+        check("records without the v2 settings resume under the defaults", True)
+    except SystemExit:
+        check("records without the v2 settings resume under the defaults", False)
+    try:
+        run_guard.process_file(path, args_for(tmp, detect_scope="answer", calc_check=True), FakeGenerator({}),
+                               fake_detect, "fake-detector")
+        check("v2 options refused in a v1 output folder", False)
+    except SystemExit:
+        check("v2 options refused in a v1 output folder", True)
+
+    # C2 v2: --detect-scope answer --calc-check.
+    tmp4 = Path(tempfile.mkdtemp())
+    recs4 = [record("q_calc", "How did net income change?", "51000000 USD", "734000000 - 683000000 = 51000000.", ev),
+             record("q_expl", "How did net income change?", "Increased", "From 683000000 to 999999999 USD.", ev),
+             record("q_ans", "How did net income change?", "123456 USD", "Guess.", ev),
+             record("q_empty", "How did net income change?", "", "Net income was 683000000 USD.", ev)]
+    p4 = tmp4 / "root" / "baseline" / "qwen" / "c0ffee.jsonl"
+    p4.parent.mkdir(parents=True)
+    p4.write_text("\n".join(json.dumps(r) for r in recs4) + "\n", encoding="utf-8")
+    v1 = run_guard.process_file(p4, args_for(tmp4, dry_run=True), None, fake_detect, "fake-detector")
+    v2 = run_guard.process_file(p4, args_for(tmp4, dry_run=True, detect_scope="answer", calc_check=True), None,
+                                fake_detect, "fake-detector")
+    check("v2 dry run: v1 retries 3 of 4 (calc, expl, ans), v2 retries 2 (ans, empty)",
+          v1["would retry"] == 3 and v2["would retry"] == 2)
+    gen4 = FakeGenerator({"q_ans": "Increased from 683000000 to 734000000 USD", "q_empty": "Increased"})
+    run_guard.process_file(p4, args_for(tmp4, detect_scope="answer", calc_check=True), gen4, fake_detect, "fake-detector")
+    o4 = {r["example_id"]: r for r in run_guard.read_latest(tmp4 / "out" / "guard" / "qwen" / "c0ffee.jsonl")}
+    d_calc = o4["q_calc"]["generations"][0]["detection"]
+    check("v2: computed number cleared by the calc check, no retry",
+          o4["q_calc"]["guard"]["attempts"] == 1 and d_calc["detector_flagged"] and not d_calc["needs_retry"]
+          and [s["text"] for s in d_calc["cleared_spans"]] == ["51000000"] and d_calc["scope"] == "answer")
+    check("v2: a number only in the explanation is not checked", o4["q_expl"]["guard"]["attempts"] == 1)
+    check("v2: unsupported answer field retried and fixed",
+          o4["q_ans"]["guard"]["final_attempt"] == 2 and o4["q_ans"]["guard"]["answer_changed"])
+    check("v2: empty answer field retried", o4["q_empty"]["guard"]["retried"])
+    v2_prompt = next(c[0] for c in gen4.calls if '"q_ans"' in c[0])
+    check("v2: the retry prompt lists the remaining span", '- "123456"' in v2_prompt)
+    check("v2: settings recorded", o4["q_ans"]["guard"]["detect_scope"] == "answer"
+          and o4["q_ans"]["guard"]["calc_check"] == run_guard.CALC_CHECK_VERSION)
+
     # The export zip layout (scripts/analysis/export_records.py): records/<family>/C1.jsonl.
     export = tmp / "export"
     c1 = export / "records" / "qwen" / "C1.jsonl"

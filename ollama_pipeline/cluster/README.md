@@ -108,3 +108,18 @@ sbatch --array=0 --export=ALL,MODE=grade,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C clus
 `outputs/external/grading/summary.csv` has, per model and grader, C1 and guard accuracy (matches over
 the 4,439 eligible questions; `high` counts needs_review as right) and how many answers the guard
 fixed and broke.
+
+## C2 v2 (answer field only + calculation check)
+
+The same jobs with `DETECT_SCOPE=answer CALC_CHECK=1` run C2 v2: LettuceDetect checks the answer
+field only, and flagged spans whose numbers the answer accounts for are cleared (`calc_check.py`).
+Give it its own `OUT_DIR`: a folder that already holds C2 v1 records is refused (other settings).
+
+```bash
+V2=ALL,DETECT_SCOPE=answer,CALC_CHECK=1,OUT_DIR=outputs/external/v2,BASELINE_ROOT=$B
+sbatch --export=$V2,MODE=dry-run cluster/guard.slurm                                     # retries per model
+sbatch --export=$V2,MODE=full,CLUSTER_CONFIG=$C cluster/guard.slurm
+sbatch --array=0 --export=$V2,MODE=grade,CLUSTER_CONFIG=$C cluster/guard.slurm             # after the full runs
+python analysis/c2_metrics.py --export $B --guard-root outputs/external/v2 \
+    --grading outputs/external/v2/grading --out-dir outputs/external/v2/analysis
+```

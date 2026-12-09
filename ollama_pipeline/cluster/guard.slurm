@@ -36,6 +36,9 @@
 # OUT_DIR         default outputs/external.   LIMIT  first N questions (dry-run, full).
 # N               questions per model for align (default 10). SAMPLE=random picks them at random (SEED).
 # GUARD_PYTHON    default ~/venvs/guard595/bin/python.   CUDA_MODULE  default cuda/12.8.2.
+# DETECT_SCOPE    dry-run, full: claim (default, C2 as first run) or answer (check the answer field only).
+# CALC_CHECK      dry-run, full: set to 1 to clear flagged spans whose numbers the answer accounts for.
+#                 C2 v2 = DETECT_SCOPE=answer CALC_CHECK=1, with its own OUT_DIR (e.g. outputs/external/v2).
 # REDO_INVALID    full: set to 1 to first redo the answers an unusable retry replaced (run_guard.py
 #                 --redo-invalid-retries; for files written before that rule).
 # USE_MPS         1 (default): run an MPS daemon so LettuceDetect and llama-server share the GPU.
@@ -109,17 +112,20 @@ git log -1 --oneline 2>/dev/null || true
 
 limit=()
 [[ -n "${LIMIT:-}" ]] && limit=(--limit "$LIMIT")
+v2=(--detect-scope "${DETECT_SCOPE:-claim}")
+[[ "${CALC_CHECK:-0}" == 1 ]] && v2+=(--calc-check)
+echo "guard options: ${v2[*]}  out: $OUT_DIR"
 case "$MODE" in
     dry-run)
         "$GUARD_PYTHON" run_guard.py --baseline-root "$BASELINE_ROOT" --models "$family" \
-            --out-dir "$OUT_DIR" --dry-run "${limit[@]}" ;;
+            --out-dir "$OUT_DIR" --dry-run "${limit[@]}" "${v2[@]}" ;;
     align)
         "$GUARD_PYTHON" tests/check_alignment.py --baseline-root "$BASELINE_ROOT" \
             --config "$CLUSTER_CONFIG" --models "$family" --n "${N:-10}" --out-dir "$OUT_DIR" \
             --sample "${SAMPLE:-first}" --seed "${SEED:-0}" ;;
     full)
         "$GUARD_PYTHON" run_guard.py --baseline-root "$BASELINE_ROOT" --config "$CLUSTER_CONFIG" \
-            --models "$family" --out-dir "$OUT_DIR" "${limit[@]}" ${REDO_INVALID:+--redo-invalid-retries} ;;
+            --models "$family" --out-dir "$OUT_DIR" "${limit[@]}" "${v2[@]}" ${REDO_INVALID:+--redo-invalid-retries} ;;
     grade-check)
         "$GUARD_PYTHON" grade_guard.py --export "$BASELINE_ROOT" --config "$CLUSTER_CONFIG" \
             --verifier-path "$VERIFIER_PATH" --check "${N:-30}" --out-dir "$OUT_DIR" ;;

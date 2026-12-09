@@ -14,7 +14,9 @@ For each question of a root Config 1 results file:
               shows it (each document with its "[id] company=... date=... type=..." header),
               after number/date normalization (normalize.py).
               C2 v2 options (off by default, so the defaults reproduce C2 as first run):
-                --detect-scope answer   check the answer field only, not the explanation
+                --detect-scope answer   check the answer field only, not the explanation; an
+                                        abstention ("Insufficient evidence") passes unchecked,
+                                        since it makes no claim (LettuceDetect flags the phrase)
                 --calc-check            clear flagged spans whose numbers the answer accounts for
                                         (calc_check.py: in the evidence or question, or computed
                                         from such numbers in its own explanation)
@@ -48,7 +50,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from answer_format import claim_text
+from answer_format import claim_text, is_refusal
 from calc_check import CALC_CHECK_VERSION, Grounding, clear_spans
 from normalize import NORMALIZE_VERSION, normalize
 from prompts import EXTERNAL_REPROMPT_VERSION, external_reprompt
@@ -119,11 +121,15 @@ def skip_reason(record: dict) -> str | None:
 def run_detection(detect_fn, passages: list[str], question: str, gen: dict, min_confidence: float,
                   scope: str = "claim", calc_check: bool = False) -> dict:
     """LettuceDetect on the claim (scope "claim": answer + explanation) or on the answer field alone
-    (scope "answer"). With calc_check, spans whose numbers the answer accounts for are cleared: they
+    (scope "answer"; an abstention then passes unchecked). With calc_check, spans whose numbers the answer accounts for are cleared: they
     move from "spans" to "cleared_spans", and "spans" keeps what the retry prompt lists."""
     parsed = gen.get("parsed_answer") or {}
     claim = claim_text(parsed)
     target = claim if scope == "claim" else f"{parsed.get('answer', '')}".strip()
+    if scope == "answer" and target and is_refusal(parsed):
+        return {"flagged": False, "spans": [], "n_chunks": 0, "input_tokens": 0, "over_limit": False,
+                "latency_s": 0.0, "scope": scope, "abstention": True, "empty_answer": False,
+                "needs_retry": False}
     d = detect_fn(passages, question, target, min_confidence=min_confidence, normalize=True)
     d["scope"] = scope
     if calc_check and d["spans"]:

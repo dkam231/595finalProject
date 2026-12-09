@@ -259,15 +259,16 @@ def run_tests():
     recs4 = [record("q_calc", "How did net income change?", "51000000 USD", "734000000 - 683000000 = 51000000.", ev),
              record("q_expl", "How did net income change?", "Increased", "From 683000000 to 999999999 USD.", ev),
              record("q_ans", "How did net income change?", "123456 USD", "Guess.", ev),
-             record("q_empty", "How did net income change?", "", "Net income was 683000000 USD.", ev)]
+             record("q_empty", "How did net income change?", "", "Net income was 683000000 USD.", ev),
+             record("q_abst", "How did net income change?", "Insufficient evidence for 555555", "No data.", ev)]
     p4 = tmp4 / "root" / "baseline" / "qwen" / "c0ffee.jsonl"
     p4.parent.mkdir(parents=True)
     p4.write_text("\n".join(json.dumps(r) for r in recs4) + "\n", encoding="utf-8")
     v1 = run_guard.process_file(p4, args_for(tmp4, dry_run=True), None, fake_detect, "fake-detector")
     v2 = run_guard.process_file(p4, args_for(tmp4, dry_run=True, detect_scope="answer", calc_check=True), None,
                                 fake_detect, "fake-detector")
-    check("v2 dry run: v1 retries 3 of 4 (calc, expl, ans), v2 retries 2 (ans, empty)",
-          v1["would retry"] == 3 and v2["would retry"] == 2)
+    check("v2 dry run: v1 retries 4 of 5 (calc, expl, ans, abst), v2 retries 2 (ans, empty)",
+          v1["would retry"] == 4 and v2["would retry"] == 2)
     gen4 = FakeGenerator({"q_ans": "Increased from 683000000 to 734000000 USD", "q_empty": "Increased"})
     run_guard.process_file(p4, args_for(tmp4, detect_scope="answer", calc_check=True), gen4, fake_detect, "fake-detector")
     o4 = {r["example_id"]: r for r in run_guard.read_latest(tmp4 / "out" / "guard" / "qwen" / "c0ffee.jsonl")}
@@ -279,6 +280,8 @@ def run_tests():
     check("v2: unsupported answer field retried and fixed",
           o4["q_ans"]["guard"]["final_attempt"] == 2 and o4["q_ans"]["guard"]["answer_changed"])
     check("v2: empty answer field retried", o4["q_empty"]["guard"]["retried"])
+    d_abst = o4["q_abst"]["generations"][0]["detection"]
+    check("v2: an abstention passes unchecked", o4["q_abst"]["guard"]["attempts"] == 1 and d_abst["abstention"])
     v2_prompt = next(c[0] for c in gen4.calls if '"q_ans"' in c[0])
     check("v2: the retry prompt lists the remaining span", '- "123456"' in v2_prompt)
     check("v2: settings recorded", o4["q_ans"]["guard"]["detect_scope"] == "answer"

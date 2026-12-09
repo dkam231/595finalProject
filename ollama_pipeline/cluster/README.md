@@ -112,7 +112,8 @@ fixed and broke.
 ## C2 v2 (answer field only + calculation check)
 
 The same jobs with `DETECT_SCOPE=answer CALC_CHECK=1` run C2 v2: LettuceDetect checks the answer
-field only, and flagged spans whose numbers the answer accounts for are cleared (`calc_check.py`).
+field only (an abstention passes unchecked: LettuceDetect flags "Insufficient evidence" itself), and
+flagged spans whose numbers the answer accounts for are cleared (`calc_check.py`).
 Give it its own `OUT_DIR`: a folder that already holds C2 v1 records is refused (other settings).
 
 ```bash

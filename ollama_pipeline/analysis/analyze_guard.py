@@ -5,7 +5,8 @@ Pairs every eligible question's C1 verdict (the baseline export) with its guard 
 (grade_guard.py's output) per model and grader, and reports:
 
   metrics      accuracy (match / eligible), answered, abstained, wrong (mismatch: answered and graded
-               wrong), needs_review, precision (match / answered), for three policies:
+               wrong), needs_review, precision (match / answered), recall (match / eligible, = accuracy)
+               and F1 (their harmonic mean), for three policies:
                  c1           the baseline's C1 answers
                  guard        the guard as run (first retry that passed, otherwise attempt 1)
                  keep_answer  the guard, except that a retry which abstains where C1 answered is not
@@ -95,6 +96,8 @@ def metrics(rows: list[dict], policy: str) -> dict:
             "correct": states["correct"], "wrong": states["wrong"], "review": states["review"],
             "answered": answered, "abstained": sum(with_policy(r, policy)[1] == "abstained" for r in rows),
             "precision": round(states["correct"] / answered, 4) if answered else None,
+            "recall": round(states["correct"] / n, 4) if n else None,          # = accuracy (QA with abstention)
+            "f1": round(2 * states["correct"] / (answered + n), 4) if answered + n else None,
             "wrong_rate_answered": round(states["wrong"] / answered, 4) if answered else None}
 
 

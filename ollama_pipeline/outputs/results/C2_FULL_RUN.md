@@ -50,24 +50,74 @@ by consensus; grader disagreements left out; AUROC ranks answers by their highes
 | F1 | 0.567 | 0.498 | 0.618 |
 | AUROC | 0.653 | 0.560 | 0.590 |
 
+*AUROC* (area under the ROC curve) measures how well a score ranks wrong answers above correct ones,
+independent of the 0.5 flag threshold: it is the probability that a randomly chosen wrong answer gets
+a higher score than a randomly chosen correct one (ties count half). The score here is the highest
+confidence among the answer's flagged spans (0 if none). 0.5 is chance, 1.0 is a perfect ranking.
+Precision, recall and F1 above depend on the threshold; AUROC shows whether any threshold could do
+much better.
+
 The detector is only modestly better than chance on this benchmark, and for Phi close to chance.
 
 ## 3. Overall results (consensus grader)
 
 Accuracy = correct / 4,439. *Wrong* = answered and graded wrong; *review* = the two graders disagree
-(counted as not correct). *Precision* = correct / answered.
+(counted as not correct). *Answered* = eligible - abstained - answers without a usable final answer
+(see below). *Precision* = correct / answered. *Recall* = correct / eligible. *F1* = harmonic mean of
+precision and recall.
 
-| Model | Policy | Accuracy | Correct | Wrong | Review | Abstained | Precision |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Qwen | C1 | 43.7% | 1,940 | 1,064 | 303 | 1,085 | 58.7% |
-| | C2 | 41.9% | 1,861 | 916 | 273 | 1,342 | 61.0% |
-| | keep_answer | 44.2% | 1,960 | 1,041 | 307 | 1,084 | 59.3% |
-| Phi | C1 | 35.3% | 1,568 | 1,186 | 528 | 1,125 | 47.8% |
-| | C2 | 30.4% | 1,349 | 1,007 | 404 | 1,646 | 48.9% |
-| | keep_answer | 34.8% | 1,544 | 1,239 | 498 | 1,125 | 47.1% |
-| Llama | C1 | 25.3% | 1,121 | 1,065 | 281 | 1,724 | 45.4% |
-| | C2 | 23.5% | 1,041 | 948 | 246 | 1,955 | 46.6% |
-| | keep_answer | 25.3% | 1,125 | 1,067 | 278 | 1,720 | 45.6% |
+**Why recall equals accuracy here.** Recall divides the correct answers by the questions that should
+have been answered correctly. Every eligible question has a gold answer and none is meant to be
+abstained on, so that denominator is all 4,439 questions, the same as accuracy's. Under this
+definition the two coincide even though the policies abstain: an abstention (or an invalid answer) is
+a miss in both, and abstaining raises only precision, whose denominator is the answered questions.
+They would differ if the benchmark had unanswerable questions (abstaining on one counts toward
+accuracy as a true negative but never toward recall), or under other definitions of recall, such as
+per-class or partial-credit recall. The recall in section 2 is such a different quantity: the share
+of wrong answers the detector flags.
+
+| Model | Policy | Accuracy | Correct | Wrong | Review | Abstained | Answered | Precision | Recall | F1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen | C1 | 43.7% | 1,940 | 1,064 | 303 | 1,085 | 3,307 | 58.7% | 43.7% | 50.1% |
+| | C2 | 41.9% | 1,861 | 916 | 273 | 1,342 | 3,050 | 61.0% | 41.9% | 49.7% |
+| | keep_answer | 44.2% | 1,960 | 1,041 | 307 | 1,084 | 3,308 | 59.3% | 44.2% | 50.6% |
+| Phi | C1 | 35.3% | 1,568 | 1,186 | 528 | 1,125 | 3,282 | 47.8% | 35.3% | 40.6% |
+| | C2 | 30.4% | 1,349 | 1,007 | 404 | 1,646 | 2,760 | 48.9% | 30.4% | 37.5% |
+| | keep_answer | 34.8% | 1,544 | 1,239 | 498 | 1,125 | 3,281 | 47.1% | 34.8% | 40.0% |
+| Llama | C1 | 25.3% | 1,121 | 1,065 | 281 | 1,724 | 2,467 | 45.4% | 25.3% | 32.5% |
+| | C2 | 23.5% | 1,041 | 948 | 246 | 1,955 | 2,235 | 46.6% | 23.5% | 31.2% |
+| | keep_answer | 25.3% | 1,125 | 1,067 | 278 | 1,720 | 2,470 | 45.5% | 25.3% | 32.6% |
+
+**The rows do not add up to 4,439.** Correct + wrong + review + abstained leaves out the questions
+without a usable final answer, which the graders score as no answer (`NO_ANSWER_OUTCOMES` in
+`grading.py`) and so count as not correct:
+
+| | Qwen | Phi | Llama |
+| --- | --- | --- | --- |
+| Cut off at the token limit (`truncated`, all policies) | 47 | 28 | 64 |
+| No readable final answer (`missing_final`), C1 / C2 and keep_answer | 0 / 0 | 4 / 5 | 184 / 185 |
+| Total left out, C1 / C2 and keep_answer | 47 / 47 | 32 / 33 | 248 / 249 |
+
+The C1 counts are the `outcome_truncated_n` and `outcome_missing_final_n` columns of the team's
+consensus report. For C2 and keep_answer they are the remainder: C2 keeps every cut-off attempt 1
+(section 1) and never accepts a cut-off retry, so the cut-off count is unchanged and the one extra
+question for Phi and Llama is a retry without a readable final answer.
+
+`missing_final` means `extract_final_assertion` found no answer even after its two repairs (code
+fences and escapes; the `"answer"` field alone). In C1 they are answers in a form the extractor does not accept:
+
+| C1 `missing_final` | Phi | Llama |
+| --- | ---: | ---: |
+| `"answer": insufficient evidence` without quotes (a meant abstention) | 0 | 94 |
+| `"answer"` is an object, e.g. one value per company | 4 | 82 |
+| `"answer"` is an unevaluated formula, e.g. `(a - b) / c`, or `2.1e9` | 0 | 8 |
+
+These questions count as not correct in accuracy and recall, so the two still match, and they are
+left out of precision's denominator (answered). Had Llama's 94 unquoted abstentions been parsed, its
+abstained count would be 94 higher; correct would not change.
+
+F1 counts an abstention as a miss, so it rewards coverage: C2 lowers it for all three models
+(Qwen -0.4, Phi -3.1, Llama -1.3 points), because its precision gain is smaller than its recall loss.
 
 *keep_answer* is simulated from the saved verdicts: a retry that abstains where C1 answered is not
 taken, and the C1 answer stays. A real run under that rule could try a second retry instead, so this
@@ -105,6 +155,18 @@ phi_c = (correct - c * wrong) / eligible, where c is how much worse a wrong answ
 (abstentions and grader disagreements score 0). This is the effective-reliability score used for
 models that may abstain (Whitehead et al., 2022, "Reliable Visual Question Answering: Abstain Rather
 Than Answer Incorrectly").
+
+In other words, each correct answer scores +1, each wrong answer -c, and each abstention 0, averaged
+over all eligible questions. Accuracy alone treats a wrong answer and an abstention the same (both 0),
+so it can only punish abstaining; phi_c also rewards avoiding a wrong answer. c sets the price of a
+mistake: phi_0.5 is lenient, phi_1 weighs a mistake as much as a correct answer, phi_2 assumes
+mistakes are costly (as in financial QA, where a wrong figure can be acted on).
+
+C2 changes phi_c by (change in correct - c * change in wrong) / 4,439. For Qwen it gives up 79
+correct answers and removes 148 wrong ones, so phi_1 rises by (-79 + 148) / 4,439 = +0.0155. C2 beats
+C1 whenever c exceeds correct lost / wrong removed: 0.53 for Qwen (79 / 148), 0.68 for Llama
+(80 / 117) and 1.22 for Phi (219 / 179). That is why all three improve at phi_2, Qwen and Llama at
+phi_1, and none at phi_0.5.
 
 | Model | System | Coverage | Accuracy (low-high) | Selective accuracy | Risk | phi_0.5 | phi_1 | phi_2 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

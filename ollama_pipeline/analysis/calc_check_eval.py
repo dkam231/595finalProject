@@ -1,24 +1,30 @@
 """
-Method 2 offline: how the calculation check (calc_check.py) would change C2's attempt-1 flags, from the
-saved C2 run (no model, no detector; fine on a login node).
+Methods 2 and 3 offline: how C2's attempt-1 flags change with the calculation check (calc_check.py)
+and/or when only the answer field counts, from the saved C2 run (no model, no detector; fine on a
+login node).
 
-For every checked question, the check clears LettuceDetect's flagged spans whose numbers the answer
-accounts for (grounded in the evidence or question, or computed from such numbers in its own
-explanation; see calc_check.py). The answer stays flagged if any span remains (or it is empty). The
-check only removes flags, so retries after it are a subset of C2's; their effect on accuracy needs a
-rerun, but the attempt-1 numbers are exact:
+Variants (each only removes flags, so its retries are a subset of C2's):
+  as_run       C2 as run: flagged if LettuceDetect found any span (or the answer is empty)
+  calc         method 2: spans whose numbers the answer accounts for are cleared (calc_check.py)
+  answer_only  method 3, approximated: only spans that overlap the answer field count; spans in the
+               explanation are ignored. LettuceDetect saw answer + explanation, so a rerun on the
+               answer alone could flag differently; this is an estimate of that rerun
+  answer_calc  both: spans in the answer field, minus those the calculation check clears (operands
+               may come from the explanation)
 
-  retry rate   flagged / checked, before and after the check
+Per model and variant, exact for the saved spans:
+  retry rate   flagged / checked
   detector     flag rate, precision, recall (wrong answers caught), F1 on C1's answered answers graded
-               correct or wrong (the population of c2_metrics.py's detector table), before and after
-  cleared      answers whose flag the check removed, by C1 verdict (correct / wrong / review / abstained)
-  spans        flagged spans, spans with a number, spans cleared, and how their numbers were verified
+               correct or wrong (the population of c2_metrics.py's detector table)
+  cleared      answers flagged as run but not under the variant, by C1 verdict
+  spans        for calc: flagged spans, cleared, kept with an unverified number, kept without numbers
 
     python analysis/calc_check_eval.py --export ~/baseline/export [--grader consensus] [--samples 40]
 
 Writes <out-dir>/calc_check.csv and calc_check_samples.jsonl (default outputs/external/analysis): up
-to --samples questions per model and kind, for reading by hand: "cleared_wrong" (a wrong answer the
-check let through) and "kept_correct" (a correct answer still flagged, with what stays unverified).
+to --samples questions per model, variant (calc, answer_calc) and kind, for reading by hand:
+"cleared_wrong" (a wrong answer the variant lets through) and "kept_correct" (a correct answer still
+flagged, with the spans that remain).
 """
 from __future__ import annotations
 
@@ -38,84 +44,91 @@ from grade_guard import load_export  # noqa: E402
 from normalize import normalize  # noqa: E402
 from run_guard import evidence_passages, question_of  # noqa: E402
 
+VARIANTS = ("as_run", "calc", "answer_only", "answer_calc")
+SAMPLED = ("calc", "answer_calc")
+
 
 def recheck(record: dict) -> dict | None:
-    """Attempt 1 of one C2 record, before and after the check; None if C2 did not check it."""
+    """Attempt 1 of one C2 record under each variant; None if C2 did not check it."""
     g = record.get("guard") or {}
     gens = record.get("generations") or []
     if g.get("skipped") or record.get("status") != "ok" or not gens:
         return None
     det = gens[0].get("detection") or {}
+    parsed = gens[0].get("parsed_answer") or {}
     spans = [s for s in det.get("spans") or [] if isinstance(s, dict)]
-    before = bool(det.get("needs_retry"))
+    flagged = bool(det.get("needs_retry"))
     answer = det.get("checked_answer")
     if answer is None:
-        answer = normalize(claim_text(gens[0].get("parsed_answer") or {}))
-    if before and spans:
+        answer = normalize(claim_text(parsed))
+    head = normalize(f"{parsed.get('answer', '')}")                  # the answer field, as claim_text starts
+    aligned = answer.startswith(head)
+    in_answer = lambda s: (s.get("start") if s.get("start") is not None else answer.find(s.get("text") or "\0")) \
+        < len(head)                                                                    # noqa: E731
+    if flagged and spans:
         grounding = Grounding([normalize(p) for p in evidence_passages(record.get("evidence") or [])]
                               + [normalize(question_of(record))])
         keep, cleared = clear_spans(answer, spans, grounding)
     else:
         keep, cleared = spans, []
-    after = before and (bool(keep) or not spans)          # no spans but flagged: an empty answer
-    return {"flagged_before": before, "flagged_after": after, "spans": len(spans), "kept_spans": keep,
-            "cleared_spans": cleared, "answer": answer}
+    empty = flagged and not spans                                      # an empty answer: flagged by any variant
+    kept = {"as_run": spans, "calc": keep, "answer_only": [s for s in spans if in_answer(s)],
+            "answer_calc": [s for s in keep if in_answer(s)]}
+    return {"checked": True, "aligned": aligned, "answer": answer, "spans": len(spans), "cleared_spans": cleared,
+            "kept": kept, **{f"flag_{v}": flagged and (empty or bool(kept[v])) for v in VARIANTS}}
 
 
 def detector(rows: list[dict], key: str) -> dict:
-    use = [r for r in rows if r["c1_out"] == "answered" and r["c1"] in ("match", "mismatch")
-           and r.get(key) is not None]
+    use = [r for r in rows if r["c1_out"] == "answered" and r["c1"] in ("match", "mismatch") and r.get("checked")]
     tp = sum(r[key] and r["c1"] == "mismatch" for r in use)
     fp = sum(r[key] and r["c1"] == "match" for r in use)
     fn = sum(not r[key] and r["c1"] == "mismatch" for r in use)
     p = tp / (tp + fp) if tp + fp else None
     rec = tp / (tp + fn) if tp + fn else None
-    return {"n": len(use), "flag_rate": round((tp + fp) / len(use), 4) if use else None,
-            "precision": round(p, 4) if p is not None else None,
-            "recall": round(rec, 4) if rec is not None else None,
-            "f1": round(2 * p * rec / (p + rec), 4) if p and rec else None}
+    return {"det_n": len(use), "det_flag_rate": round((tp + fp) / len(use), 4) if use else None,
+            "det_precision": round(p, 4) if p is not None else None,
+            "det_recall": round(rec, 4) if rec is not None else None,
+            "det_f1": round(2 * p * rec / (p + rec), 4) if p and rec else None}
 
 
-def evaluate(rows: list[dict]) -> dict:
-    checked = [r for r in rows if r.get("flagged_before") is not None]
-    before = sum(r["flagged_before"] for r in checked)
-    after = sum(r["flagged_after"] for r in checked)
-    cleared = [r for r in checked if r["flagged_before"] and not r["flagged_after"]]
-    kind = lambda r: {"match": "correct", "mismatch": "wrong"}.get(r["c1"], "review") \
-        if r["c1_out"] == "answered" else r["c1_out"]                                   # noqa: E731
-    by = Counter(kind(r) for r in cleared)
-    spans = [s for r in checked for s in r["cleared_spans"]]
-    how = Counter(h for s in spans for h in s["how"])
-    numeric_kept = sum(bool(s.get("unverified")) for r in checked for s in r["kept_spans"])
-    d0, d1 = detector(rows, "flagged_before"), detector(rows, "flagged_after")
-    return {
-        "checked": len(checked), "flagged_before": before, "flagged_after": after,
-        "retry_rate_before": round(before / len(checked), 4) if checked else None,
-        "retry_rate_after": round(after / len(checked), 4) if checked else None,
-        "cleared_answers": len(cleared), **{f"cleared_{k}": by.get(k, 0) for k in ("correct", "wrong", "review", "abstained")},
-        "det_n": d0["n"], "det_flag_rate_before": d0["flag_rate"], "det_flag_rate_after": d1["flag_rate"],
-        "det_precision_before": d0["precision"], "det_precision_after": d1["precision"],
-        "det_recall_before": d0["recall"], "det_recall_after": d1["recall"],
-        "det_f1_before": d0["f1"], "det_f1_after": d1["f1"],
-        "spans": sum(r["spans"] for r in checked), "spans_cleared": len(spans),
-        "spans_kept_with_unverified_number": numeric_kept,
-        **{f"numbers_{k}": v for k, v in sorted(how.items())},
-    }
+def kind(r: dict) -> str:
+    if r["c1_out"] != "answered":
+        return r["c1_out"]
+    return {"match": "correct", "mismatch": "wrong"}.get(r["c1"], "review")
 
 
-def samples(rows: list[dict], model: str, n: int) -> list[dict]:
-    out = []
-    cleared_wrong = [r for r in rows if r.get("flagged_before") and not r["flagged_after"] and r["c1"] == "mismatch"
-                     and r["c1_out"] == "answered"]
-    kept_correct = [r for r in rows if r.get("flagged_after") and r["c1"] == "match" and r["c1_out"] == "answered"]
-    for kind, group in (("cleared_wrong", cleared_wrong), ("kept_correct", kept_correct)):
-        for r in group[:n]:
-            out.append({"model": model, "kind": kind, "example_id": r["qid"], "task": r.get("task"),
-                        "answer": r["answer"],
-                        "cleared": [{"text": s.get("text"), "numbers": s["numbers"], "how": s["how"]}
-                                    for s in r["cleared_spans"]],
-                        "kept": [{"text": s.get("text"), "unverified": s.get("unverified")} for s in r["kept_spans"]]})
+def evaluate(rows: list[dict], variant: str) -> dict:
+    checked = [r for r in rows if r.get("checked")]
+    key = f"flag_{variant}"
+    flagged = sum(r[key] for r in checked)
+    cleared = Counter(kind(r) for r in checked if r["flag_as_run"] and not r[key])
+    out = {"variant": variant, "checked": len(checked), "flagged": flagged,
+           "retry_rate": round(flagged / len(checked), 4) if checked else None,
+           "cleared_answers": sum(cleared.values()),
+           **{f"cleared_{k}": cleared.get(k, 0) for k in ("correct", "wrong", "review", "abstained")},
+           **detector(rows, key)}
+    if variant == "calc":
+        kept = [s for r in checked for s in r["kept"]["calc"]]
+        how = Counter(h for r in checked for s in r["cleared_spans"] for h in s["how"])
+        out.update(spans=sum(r["spans"] for r in checked), spans_cleared=sum(len(r["cleared_spans"]) for r in checked),
+                   spans_kept_unverified_number=sum(bool(s.get("unverified")) for s in kept),
+                   spans_kept_no_number=sum(not s.get("unverified") for s in kept),
+                   **{f"numbers_{k}": v for k, v in sorted(how.items())})
+    if variant.startswith("answer"):
+        out["not_aligned"] = sum(not r["aligned"] for r in checked)
     return out
+
+
+def samples(rows: list[dict], model: str, variant: str, n: int) -> list[dict]:
+    key = f"flag_{variant}"
+    groups = {"cleared_wrong": [r for r in rows if r.get("checked") and r["flag_as_run"] and not r[key]
+                                and kind(r) == "wrong"],
+              "kept_correct": [r for r in rows if r.get("checked") and r[key] and kind(r) == "correct"]}
+    return [{"model": model, "variant": variant, "kind": k, "example_id": r["qid"], "task": r.get("task"),
+             "answer": r["answer"],
+             "cleared": [{"text": s.get("text"), "numbers": s["numbers"], "how": s["how"]} for s in r["cleared_spans"]],
+             "kept": [{"text": s.get("text"), "unverified": s.get("unverified")} for s in r["kept"][variant]]}
+            for k, group in groups.items() for r in group[:n]]
 
 
 def main(argv=None) -> list[dict]:
@@ -138,24 +151,24 @@ def main(argv=None) -> list[dict]:
         checks = {}
         for path in sorted((Path(args.guard_root) / "guard" / model).glob("*.jsonl")):
             for record in read_jsonl(path):
-                res = recheck(record)
-                checks[record["example_id"]] = res or {"flagged_before": None, "flagged_after": None}
+                checks[record["example_id"]] = recheck(record) or {"checked": False}
         rows = rows_for(data, grading, checks, model, args.grader)
-        res = {"model": model, "grader": args.grader, "calc_check": CALC_CHECK_VERSION, **evaluate(rows)}
-        table.append(res)
-        examples += samples(rows, model, args.samples)
         print(f"\n== {model} ({args.grader}, calc check {CALC_CHECK_VERSION})")
-        print(f"  retry rate      {res['retry_rate_before']:.3f} -> {res['retry_rate_after']:.3f}"
-              f"   ({res['flagged_before']} -> {res['flagged_after']} of {res['checked']} checked)")
-        print(f"  detector (n={res['det_n']})  flag rate {res['det_flag_rate_before']} -> {res['det_flag_rate_after']}"
-              f"   P {res['det_precision_before']} -> {res['det_precision_after']}"
-              f"   R {res['det_recall_before']} -> {res['det_recall_after']}"
-              f"   F1 {res['det_f1_before']} -> {res['det_f1_after']}")
-        print(f"  cleared answers {res['cleared_answers']}: correct {res['cleared_correct']}, wrong {res['cleared_wrong']},"
-              f" review {res['cleared_review']}, abstained {res['cleared_abstained']}")
-        print(f"  spans {res['spans']}: cleared {res['spans_cleared']}, kept with an unverified number "
-              f"{res['spans_kept_with_unverified_number']}; cleared numbers "
-              + ", ".join(f"{k[8:]} {v}" for k, v in res.items() if k.startswith("numbers_")))
+        print("  variant       retry rate  det P   det R   det F1  cleared: correct  wrong  review  abstained")
+        for variant in VARIANTS:
+            res = {"model": model, "grader": args.grader, "calc_check": CALC_CHECK_VERSION, **evaluate(rows, variant)}
+            table.append(res)
+            print(f"  {variant:12s}  {res['retry_rate']:>9.3f}  {res['det_precision']:.3f}   {res['det_recall']:.3f}   "
+                  f"{res['det_f1']:.3f}   {res['cleared_correct']:>15}  {res['cleared_wrong']:>5}  "
+                  f"{res['cleared_review']:>6}  {res['cleared_abstained']:>9}")
+            if variant == "calc":
+                calc = res
+            if variant.startswith("answer") and res["not_aligned"]:
+                print(f"    ({res['not_aligned']} answers whose answer field could not be located exactly)")
+        print(f"  calc spans {calc['spans']}: cleared {calc['spans_cleared']}, kept with an unverified number "
+              f"{calc['spans_kept_unverified_number']}, kept without a number {calc['spans_kept_no_number']}")
+        for variant in SAMPLED:
+            examples += samples(rows, model, variant, args.samples)
     out = Path(args.out_dir)
     write_csv(out / "calc_check.csv", table)
     out.mkdir(parents=True, exist_ok=True)

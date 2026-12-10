@@ -39,6 +39,7 @@
 # DETECT_SCOPE    dry-run, full: claim (default, C2 as first run) or answer (check the answer field only).
 # CALC_CHECK      dry-run, full: set to 1 to clear flagged spans whose numbers the answer accounts for.
 #                 C2 v2 = DETECT_SCOPE=answer CALC_CHECK=1, with its own OUT_DIR (e.g. outputs/external/v2).
+# FORMAT_CHECK    dry-run, full: set to 1 to retry answers the graders cannot read (C2 v3 = v2 + FORMAT_CHECK=1).
 # REDO_INVALID    full: set to 1 to first redo the answers an unusable retry replaced (run_guard.py
 #                 --redo-invalid-retries; for files written before that rule).
 # USE_MPS         1 (default): run an MPS daemon so LettuceDetect and llama-server share the GPU.
@@ -114,6 +115,7 @@ limit=()
 [[ -n "${LIMIT:-}" ]] && limit=(--limit "$LIMIT")
 v2=(--detect-scope "${DETECT_SCOPE:-claim}")
 [[ "${CALC_CHECK:-0}" == 1 ]] && v2+=(--calc-check)
+[[ "${FORMAT_CHECK:-0}" == 1 ]] && v2+=(--format-check)
 echo "guard options: ${v2[*]}  out: $OUT_DIR"
 case "$MODE" in
     dry-run)

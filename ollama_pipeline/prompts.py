@@ -235,6 +235,18 @@ def guard_reprompt_input(question: str, contexts: list[dict], feedback: str,
 #     answer again, ending with the root prompt's own closing line.
 
 EXTERNAL_REPROMPT_VERSION = "e1"
+
+# f1  (run_guard.py --format-check) the graders' extractor found no final answer in the previous
+#     answer: root prompt + the previous raw output + what the JSON must look like + an
+#     instruction to answer again, ending with the root prompt's own closing line.
+FORMAT_REPROMPT_VERSION = "f1"
+FORMAT_PROBLEM = (
+    'Your previous answer could not be read. Return one JSON object with the keys "answer", '
+    '"explanation" and "evidence_ids". "answer" must be one quoted string or one plain number, for '
+    'example "answer": "Nvidia", "answer": 1406200000 or "answer": "Insufficient evidence". Do not '
+    'put an object, a list or a formula in "answer": compute the value, and write several values '
+    'in one string. "explanation" must be a quoted string.')
+FORMAT_RETRY_INSTRUCTION = "Answer again using only the evidence above.\nReturn the final JSON answer."
 EXTERNAL_RETRY_INSTRUCTION = (
     "Answer again using only the evidence above. Fix or remove the unsupported parts of your "
     "previous answer; do not repeat an unsupported claim in other words. If the evidence is "
@@ -244,6 +256,9 @@ EXTERNAL_RETRY_INSTRUCTION = (
 def external_reprompt(prompt: str, previous: dict, detection: dict) -> str:
     """Retry prompt for the root pipeline. previous: the root code's generation dict
     (`text`, `parsed_answer`); detection: the guard's detection of that generation."""
+    if detection.get("format_error"):                  # f1: no readable final answer
+        prev = (previous.get("text") or "").strip()[:2000] or "(empty)"
+        return f"{prompt}\n\nYour previous answer:\n{prev}\n\n{FORMAT_PROBLEM}\n\n{FORMAT_RETRY_INSTRUCTION}"
     feedback = guard_feedback({"parsed_answer": previous.get("parsed_answer") or {},
                                "raw_output": previous.get("text", "")}, detection)
     return f"{prompt}\n\n{feedback}\n\n{EXTERNAL_RETRY_INSTRUCTION}"

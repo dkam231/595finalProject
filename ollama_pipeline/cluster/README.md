@@ -124,3 +124,17 @@ sbatch --array=0 --export=$V2,MODE=grade,CLUSTER_CONFIG=$C cluster/guard.slurm  
 python analysis/c2_metrics.py --export $B --guard-root outputs/external/v2 \
     --grading outputs/external/v2/grading --out-dir outputs/external/v2/analysis
 ```
+
+## C2 v3 (v2 + format check)
+
+`FORMAT_CHECK=1` adds `--format-check`: an answer in which the graders' extractor (root `grading.py`)
+finds no final answer, such as `"answer": insufficient evidence` without quotes or an object or formula
+in `"answer"`, is retried with a format prompt instead of being checked, and a retry the graders cannot
+read does not pass. Use another `OUT_DIR`:
+
+```bash
+V3=ALL,DETECT_SCOPE=answer,CALC_CHECK=1,FORMAT_CHECK=1,OUT_DIR=outputs/external/v3,BASELINE_ROOT=$B
+sbatch --export=$V3,MODE=dry-run cluster/guard.slurm
+sbatch --export=$V3,MODE=full,CLUSTER_CONFIG=$C cluster/guard.slurm
+sbatch --array=0 --export=$V3,MODE=grade,CLUSTER_CONFIG=$C cluster/guard.slurm
+```

@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import run_guard                                          # noqa: E402
 from answer_format import parse_answer                    # noqa: E402
 from normalize import normalize                           # noqa: E402
-from prompts import EXTERNAL_RETRY_INSTRUCTION            # noqa: E402
+from prompts import EXTERNAL_RETRY_INSTRUCTION, FORMAT_PROBLEM  # noqa: E402
 
 TEMPLATE = {"enable_thinking": False}
 SYSTEM_PROMPT = "You answer financial benchmark questions using only supplied evidence."
@@ -286,6 +286,45 @@ def run_tests():
     check("v2: the retry prompt lists the remaining span", '- "123456"' in v2_prompt)
     check("v2: settings recorded", o4["q_ans"]["guard"]["detect_scope"] == "answer"
           and o4["q_ans"]["guard"]["calc_check"] == run_guard.CALC_CHECK_VERSION)
+
+    # C2 v3: --format-check retries answers the graders' extractor cannot read.
+    tmp5 = Path(tempfile.mkdtemp())
+    unq = '{"answer": insufficient evidence, "explanation": "No data.", "evidence_ids": []}'
+    formula = '{"answer": (734000000 - 683000000) / 683000000, "explanation": "Growth."}'
+    recs5 = [record("q_unq", "How did net income change?", None, None, ev, raw=unq),
+             record("q_formula", "How did net income change?", None, None, ev, raw=formula),
+             record("q_fine", "How did net income change?", "Increased", "From 683000000 to 734000000 USD.", ev)]
+    p5 = tmp5 / "root" / "baseline" / "qwen" / "c0ffee.jsonl"
+    p5.parent.mkdir(parents=True)
+    p5.write_text("\n".join(json.dumps(r) for r in recs5) + "\n", encoding="utf-8")
+    v2_args = dict(detect_scope="answer", calc_check=True)
+    d2 = run_guard.process_file(p5, args_for(tmp5, dry_run=True, **v2_args), None, fake_detect, "fake-detector")
+    d3 = run_guard.process_file(p5, args_for(tmp5, dry_run=True, format_check=True, **v2_args), None,
+                                fake_detect, "fake-detector")
+    check("v3 dry run: v2 retries neither unreadable answer, v3 retries both as format errors",
+          d2["would retry"] == 0 and d3["would retry"] == 2 and d3["format error"] == 2)
+    gen5 = FakeGenerator({"q_unq": "Insufficient evidence",
+                          "q_formula": [{"text": '{"answer": (1 + 2), "explanation": "y"}'},
+                                        "Increased from 683000000 to 734000000 USD"]})
+    run_guard.process_file(p5, args_for(tmp5, format_check=True, **v2_args), gen5, fake_detect, "fake-detector")
+    o5 = {r["example_id"]: r for r in run_guard.read_latest(tmp5 / "out" / "guard" / "qwen" / "c0ffee.jsonl")}
+    g_unq, g_formula = o5["q_unq"]["guard"], o5["q_formula"]["guard"]
+    check("v3: unquoted abstention retried as a format error; the readable abstention passes",
+          o5["q_unq"]["generations"][0]["detection"]["format_error"] and g_unq["final_attempt"] == 2
+          and o5["q_unq"]["generations"][1]["detection"].get("abstention"))
+    check("v3: a retry with no readable final answer does not pass; the next readable one does",
+          o5["q_formula"]["generations"][1]["invalid_retry"] == "no_final_answer" and g_formula["final_attempt"] == 3)
+    check("v3: readable answers are checked as in v2", o5["q_fine"]["guard"]["attempts"] == 1)
+    fmt_prompt = next(c[0] for c in gen5.calls if '"q_unq"' in c[0])
+    check("v3: the format retry prompt shows the raw answer and the format rules",
+          unq in fmt_prompt and FORMAT_PROBLEM in fmt_prompt and fmt_prompt.endswith("Return the final JSON answer."))
+    check("v3: settings recorded", g_unq["format_check"] == run_guard.FORMAT_REPROMPT_VERSION
+          and g_unq["detect_scope"] == "answer")
+    try:
+        run_guard.process_file(p5, args_for(tmp5, **v2_args), FakeGenerator({}), fake_detect, "fake-detector")
+        check("v2 options refused in a v3 output folder", False)
+    except SystemExit:
+        check("v2 options refused in a v3 output folder", True)
 
     # The export zip layout (scripts/analysis/export_records.py): records/<family>/C1.jsonl.
     export = tmp / "export"

@@ -51,22 +51,33 @@ Open questions and findings that need team decisions are collected in [`DISCUSSI
     ├── records.py                 # shared output record format for all configs (section 7)
     ├── guard.py                   # LettuceDetect wrapper for Config 2: detect()
     ├── normalize.py               # canonical numbers and dates before detection (Config 2)
+    ├── calc_check.py              # C2 v2: clears flagged numbers the answer accounts for
     ├── make_subset.py             # creates the subsets (run once; refuses to overwrite)
     ├── run_baseline.py            # Config 1
     ├── run_guard_oracle.py        # Config 2 on our oracle Config 1 (Ollama, gold evidence)
     ├── run_guard.py               # Config 2 on the root pipeline's Config 1 (section 5.2)
     ├── team_llm.py                # the root code's LocalLLM (llama-server) for run_guard.py retries
-    ├── cluster/                   # run_guard.py on Great Lakes (A40): setup, Slurm job (cluster/README.md)
+    ├── grade_guard.py             # grades run_guard.py's results with the root grading.py (section 5.2)
+    ├── configs/local_test.yaml    # small llama-server config for tests/check_team_llm.py
+    ├── cluster/                   # run_guard.py and grading on Great Lakes (A40): setup, Slurm job (cluster/README.md)
     ├── tests/                     # checks (section 10)
     │   ├── check_ctx.py           #   num_ctx: Ollama truncation and GPU placement per model
     │   ├── check_truncation.py    #   which end of a too-long prompt Ollama drops
     │   ├── check_detector_fit.py  #   which questions fit LettuceDetect's 4K input
     │   ├── test_detector_cases.py #   LettuceDetect on 21 hand-written answers with known labels
     │   ├── test_run_guard.py      #   run_guard.py offline: fake records, generator and detector
+    │   ├── test_grade_guard.py    #   grade_guard.py offline (fake judge and verifier)
+    │   ├── test_analyze_guard.py, test_c2_metrics.py, test_threshold_sweep.py, test_calc_check_eval.py
+    │   │                          #   the analysis scripts on a tiny hand-checked export
     │   ├── check_alignment.py     #   does this machine regenerate the root Config 1 answers?
+    │   ├── check_team_llm.py      #   does the root LocalLLM (llama-server) run here, deterministically?
     │   └── test_lettucedetect.py  #   LettuceDetect sanity check (loads, uses the GPU)
     ├── analysis/
-    │   └── analyze_baseline_detection.py  # LettuceDetect on saved Config 1 answers: flag rates
+    │   ├── analyze_baseline_detection.py  # LettuceDetect on saved Config 1 answers: flag rates
+    │   ├── analyze_guard.py       # C2 vs C1: accuracy, McNemar, transitions, by task, keep_answer
+    │   ├── c2_metrics.py          # selective answering (phi_c), bootstrap CIs, detector P/R/AUROC, retries, cost
+    │   ├── threshold_sweep.py     # C2 at higher detector thresholds, from the saved run
+    │   └── calc_check_eval.py     # calculation check and answer-field-only flags, from the saved run
     ├── subsets/
     │   ├── baseline_subset.json   # 100 questions, 20 per type (main subset, shared by every config)
     │   ├── long_context.json      # 10 news questions whose context must be shortened
@@ -74,6 +85,8 @@ Open questions and findings that need team decisions are collected in [`DISCUSSI
     │   └── detector_tokens.json   # LettuceDetect input length per question
     ├── outputs/
     │   ├── results/               # shared format: results/<system>/<model>/<cohort_id>.jsonl
+    │   │   └── C2_FULL_RUN.md     #   results of C2 v1 and v2 on the final Config 1 (start here)
+    │   ├── external/              # run_guard.py / grade_guard.py / analysis outputs (not in git; v2 in external/v2/)
     │   ├── baseline_prompt_v1/    # older runs and pilots, previous per-model format
     │   ├── pilot_prompt_v2/, pilot_prompt_v2_mixed/, pilot_prompt_v3/, pilot_prompt_v4/,
     │   ├── pilot_prompt_v5/, long_v5/
@@ -776,6 +789,21 @@ relative to the current folder).
 | `python tests/check_detector_fit.py` | exact LettuceDetect input length per question; writes `subsets/detector_tokens.json` | tokenizer only |
 | `python tests/test_detector_cases.py` | 21 answers with known labels: false alarms and misses | GPU |
 | `python analysis/analyze_baseline_detection.py [--in-dir DIR]` | LettuceDetect on saved Config 1 answers (default `outputs/results/baseline`; also reads the older per-model format): flag rates by model, type, length, number format; writes `outputs/detection/` and a CSV of flagged answers for manual review | GPU |
+| `python calc_check.py` | the calculation check on 16 hand-written cases | no |
+| `python tests/test_run_guard.py`, `tests/test_grade_guard.py` | `run_guard.py` (v1 and v2 options) and `grade_guard.py` offline, with fake records, models and graders | no |
+| `python tests/test_analyze_guard.py`, `test_c2_metrics.py`, `test_threshold_sweep.py`, `test_calc_check_eval.py` | the analysis scripts on a tiny export with hand-computed results | no |
+| `python tests/check_alignment.py --baseline-root PATH --config PATH --n 10` | regenerates N root Config 1 answers and compares them with the stored ones | llama-server |
+| `python tests/check_team_llm.py [--config PATH --family F]` | the root `LocalLLM` starts llama-server, answers twice identically and stops it | llama-server |
+
+**Analysis of the C2 runs** (saved files only; fine on a login node; `--export` is the unpacked
+export zip; add `--guard-root`, `--grading` and `--out-dir` under `outputs/external/v2` for C2 v2):
+
+| Command | Writes to `outputs/external/analysis/` |
+|---|---|
+| `python analysis/analyze_guard.py --export PATH` | `metrics.csv` (C1, C2, keep_answer), `mcnemar.csv`, `transitions.csv`, `by_task.csv` |
+| `python analysis/c2_metrics.py --export PATH` | `answers.csv` (coverage, risk, phi_c), `deltas.csv` (bootstrap CIs), `detector.csv`, `retries.csv`, `cost.csv` |
+| `python analysis/threshold_sweep.py --export PATH` | `threshold_sweep.csv`: retry rate and detector P/R at thresholds 0.5-0.99 |
+| `python analysis/calc_check_eval.py --export PATH` | `calc_check.csv`, `calc_check_samples.jsonl`: calculation check and answer-field-only flags |
 
 ---
 

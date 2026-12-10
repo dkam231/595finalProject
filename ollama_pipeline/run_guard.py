@@ -26,6 +26,14 @@ For each question of a root Config 1 results file:
                                         with a format prompt (prompts f1) instead of being checked;
                                         an abstention is what the graders read as one; a retry
                                         with no readable final answer does not pass
+              Abstention challenge (off by default; needs --detect-scope answer):
+                --challenge-abstentions an attempt-1 abstention (with evidence) gets one retry that
+                                        asks the model to check the evidence again (prompts a1).
+                                        The new answer replaces the abstention only if it is a
+                                        valid, readable, non-abstaining answer that the detector
+                                        does not flag and whose answer-field numbers are all
+                                        accounted for (calc_check.verify); otherwise the
+                                        abstention stays
               Flagged = a span remains (or the answer is empty).
   retry       if flagged: the root prompt + the previous answer + the unsupported spans
               (prompts.external_reprompt, version e1), with the same system prompt and settings,
@@ -58,9 +66,10 @@ from collections import Counter
 from pathlib import Path
 
 from answer_format import claim_text, is_refusal
-from calc_check import CALC_CHECK_VERSION, Grounding, clear_spans
+from calc_check import CALC_CHECK_VERSION, Grounding, clear_spans, verify
 from normalize import NORMALIZE_VERSION, normalize
-from prompts import EXTERNAL_REPROMPT_VERSION, FORMAT_REPROMPT_VERSION, external_reprompt
+from prompts import (CHALLENGE_REPROMPT_VERSION, EXTERNAL_REPROMPT_VERSION, FORMAT_REPROMPT_VERSION,
+                     challenge_reprompt, external_reprompt)
 
 SYSTEM = "guard"
 FINAL_POLICY = "passing_retry_else_first"
@@ -68,7 +77,8 @@ DONE_STATUSES = {"ok", "excluded", "invalid", "unavailable"}   # as in the root 
 DEFAULT_OUT_DIR = "outputs/external"
 SCOPES = ("claim", "answer")      # what LettuceDetect checks: answer + explanation, or the answer field
 # Guard settings added after the first run, with the value the earlier records were made with.
-SETTING_DEFAULTS = {"detect_scope": "claim", "calc_check": None, "format_check": None}
+SETTING_DEFAULTS = {"detect_scope": "claim", "calc_check": None, "format_check": None,
+                    "challenge_abstentions": None}
 EXPORT_C1 = "C1.jsonl"          # export_records.py names the baseline records records/<family>/C1.jsonl
 
 
@@ -205,6 +215,31 @@ def detect_retry(detect_fn, passages: list[str], question: str, gen: dict, min_c
                 "error": f"{type(e).__name__}: {e}"}
 
 
+def answer_numbers_verified(gen: dict, passages: list[str], question: str, format_check: bool) -> bool:
+    """Every number in the answer field is in the evidence or question, or computed from such numbers
+    in the answer's own explanation (calc_check.verify)."""
+    parsed = gen.get("parsed_answer") or {}
+    answer = final_assertion(gen) if format_check else None
+    head = normalize(str(answer if answer is not None else parsed.get("answer", "")).strip())
+    text = f"{head} {normalize(str(parsed.get('explanation', '')))}"
+    grounding = Grounding([normalize(p) for p in passages] + [normalize(question)])
+    return all(t["verified"] for t in verify(text, grounding) if t["start"] < len(head))
+
+
+def challenge_rejected(gen: dict, passages: list[str], question: str, format_check: bool) -> str | None:
+    """Why the answer to an abstention challenge cannot replace the abstention, or None."""
+    d = gen["detection"]
+    if gen.get("invalid_retry"):
+        return gen["invalid_retry"]
+    if d.get("abstention"):
+        return "abstained_again"
+    if d.get("needs_retry"):
+        return "flagged"
+    if not answer_numbers_verified(gen, passages, question, format_check):
+        return "unverified_number"
+    return None
+
+
 def retry_needed(gen: dict) -> bool:
     """Flagged by the detector, or (for a retry) not a usable answer."""
     return bool(gen["detection"]["needs_retry"] or gen.get("invalid_retry"))
@@ -216,7 +251,7 @@ def question_of(record: dict) -> str:
 
 def guard_question(record: dict, generator, detect_fn, *, max_retries: int, min_confidence: float,
                    settings: dict, scope: str = "claim", calc_check: bool = False,
-                   format_check: bool = False) -> dict:
+                   format_check: bool = False, challenge: bool = False) -> dict:
     """The Config 2 record for one Config 1 record (system "guard", same cohort and fields)."""
     started = time.perf_counter()
     out = copy.deepcopy(record)
@@ -251,8 +286,31 @@ def guard_question(record: dict, generator, detect_fn, *, max_retries: int, min_
         gen["invalid_retry"] = invalid_retry(gen, first, format_check) or ("too_long_to_check" if gen["detection"].get("too_long") else None)
         generations.append(gen)
 
-    passed = not retry_needed(generations[-1])
-    final_index = len(generations) - 1 if passed else 0
+    challenged = None
+    if challenge and len(generations) == 1 and first["detection"].get("abstention"):
+        gen = generator.generate(challenge_reprompt(first["prompt"], first), first.get("system_prompt"),
+                                 first["settings"])
+        if gen.get("status") != "ok":
+            if "exceeds context" not in str(gen.get("error", "")):
+                raise RuntimeError(f"challenge generation failed: {gen.get('error')}")
+            stop = "context_limit"
+        else:
+            gen["role"] = "challenge"
+            gen["detection"] = detect_retry(detect_fn, passages, question, gen, min_confidence, scope, calc_check,
+                                            format_check)
+            gen["invalid_retry"] = invalid_retry(gen, first, format_check) or (
+                "too_long_to_check" if gen["detection"].get("too_long") else None)
+            reason = challenge_rejected(gen, passages, question, format_check)
+            gen["challenge"] = {"accepted": reason is None, "rejected": reason}
+            generations.append(gen)
+            challenged = gen
+
+    if challenged is not None:
+        passed = challenged["challenge"]["accepted"]
+        final_index = 1 if passed else 0
+    else:
+        passed = not retry_needed(generations[-1])
+        final_index = len(generations) - 1 if passed else 0
     final, retries = generations[final_index], generations[1:]
     ids = (final.get("parsed_answer") or {}).get("evidence_ids", [])
     malformed = not isinstance(ids, list) or any(not isinstance(x, str) for x in ids)
@@ -278,7 +336,9 @@ def guard_question(record: dict, generator, detect_fn, *, max_retries: int, min_
                     "flagged_first": generations[0]["detection"]["needs_retry"],
                     "flagged_final": final["detection"]["needs_retry"],
                     "invalid_retries": sum(bool(g.get("invalid_retry")) for g in generations[1:]),
-                    "stop_reason": stop or ("passed" if passed else "max_retries"),
+                    "challenged": challenged is not None,
+                    "stop_reason": stop or (("challenge_accepted" if passed else "challenge_rejected") if challenged
+                                            else "passed" if passed else "max_retries"),
                     "detection_latency_s": round(sum(g["detection"]["latency_s"] for g in generations), 3)}
     return out
 
@@ -329,6 +389,7 @@ def guard_settings(args, detector_model: str, generator=None) -> dict:
             "detect_scope": getattr(args, "detect_scope", "claim"),
             "calc_check": CALC_CHECK_VERSION if getattr(args, "calc_check", False) else None,
             "format_check": FORMAT_REPROMPT_VERSION if getattr(args, "format_check", False) else None,
+            "challenge_abstentions": CHALLENGE_REPROMPT_VERSION if getattr(args, "challenge_abstentions", False) else None,
             "generator": generator.identity() if generator is not None else None}
 
 
@@ -376,6 +437,9 @@ def process_file(path: Path, args, generator, detect_fn, detector_model: str) ->
     stats = Counter()
     scope, calc = getattr(args, "detect_scope", "claim"), getattr(args, "calc_check", False)
     fmt = getattr(args, "format_check", False)
+    chal = getattr(args, "challenge_abstentions", False)
+    if chal and scope != "answer":
+        raise SystemExit("--challenge-abstentions needs --detect-scope answer")
 
     if args.dry_run:
         out_path = Path(args.out_dir) / "dry_run" / family / f"{cohort}.jsonl"
@@ -394,6 +458,9 @@ def process_file(path: Path, args, generator, detect_fn, detector_model: str) ->
                 if fmt:
                     row["format_error"] = bool(d.get("format_error"))
                     stats["format error"] += bool(d.get("format_error"))
+                if chal:
+                    row["would_challenge"] = bool(d.get("abstention"))
+                    stats["would challenge"] += bool(d.get("abstention"))
                 stats["would retry"] += d["needs_retry"]
             append(out_path, row)
         print(f"{family}/{cohort}: {dict(stats)} -> {out_path}")
@@ -413,7 +480,7 @@ def process_file(path: Path, args, generator, detect_fn, detector_model: str) ->
         try:
             out = guard_question(record, generator, detect_fn, max_retries=args.max_retries,
                                  min_confidence=args.min_confidence, settings=settings,
-                                 scope=scope, calc_check=calc, format_check=fmt)
+                                 scope=scope, calc_check=calc, format_check=fmt, challenge=chal)
         except Exception as e:                                       # recorded; redone next run
             stats["failed"] += 1
             append(out_path, error_record(record, e, settings))
@@ -425,8 +492,12 @@ def process_file(path: Path, args, generator, detect_fn, detector_model: str) ->
         stats["skipped" if g["skipped"] else "checked"] += 1
         stats["retried"] += bool(g.get("retried"))
         stats["answer replaced"] += bool(g.get("answer_changed"))
+        if chal:
+            stats["challenged"] += bool(g.get("challenged"))
+            stats["challenge accepted"] += g.get("stop_reason") == "challenge_accepted"
         trace = g["skipped"] or " -> ".join(x.get("invalid_retry") or ("format" if x["detection"].get("format_error")
-                                             else "flagged" if x["detection"]["needs_retry"] else "ok")
+                                             else "flagged" if x["detection"]["needs_retry"]
+                                             else "abstain" if x["detection"].get("abstention") else "ok")
                                              for x in out["generations"])
         print(f"[{i}/{len(todo)}] {str(record.get('task')):16s} {trace}  [final: attempt {g['final_attempt']}]")
     print(f"{family}/{cohort}: {dict(stats)}")
@@ -449,6 +520,9 @@ def main(argv=None) -> None:
                         help="clear flagged spans whose numbers the answer accounts for (calc_check.py)")
     parser.add_argument("--format-check", action="store_true",
                         help="retry answers in which the graders' extractor finds no final answer (prompts f1)")
+    parser.add_argument("--challenge-abstentions", action="store_true",
+                        help="give attempt-1 abstentions one retry (prompts a1); keep the new answer only if it "
+                             "passes every check")
     parser.add_argument("--limit", type=int, default=None, help="only the first N questions of each file")
     parser.add_argument("--dry-run", action="store_true", help="detection only; no model is loaded")
     parser.add_argument("--redo-invalid-retries", action="store_true",

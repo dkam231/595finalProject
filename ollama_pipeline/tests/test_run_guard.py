@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import run_guard                                          # noqa: E402
 from answer_format import parse_answer                    # noqa: E402
 from normalize import normalize                           # noqa: E402
-from prompts import EXTERNAL_RETRY_INSTRUCTION, FORMAT_PROBLEM  # noqa: E402
+from prompts import CHALLENGE_PROBLEM, EXTERNAL_RETRY_INSTRUCTION, FORMAT_PROBLEM  # noqa: E402
 
 TEMPLATE = {"enable_thinking": False}
 SYSTEM_PROMPT = "You answer financial benchmark questions using only supplied evidence."
@@ -325,6 +325,44 @@ def run_tests():
         check("v2 options refused in a v3 output folder", False)
     except SystemExit:
         check("v2 options refused in a v3 output folder", True)
+
+    # Abstention challenge: --challenge-abstentions on top of v3.
+    tmp6 = Path(tempfile.mkdtemp())
+    abst = lambda qid: record(qid, "How did net income change?", "Insufficient evidence", "Not stated.", ev)  # noqa: E731
+    recs6 = [abst("q_ok"), abst("q_flag"), abst("q_again"), abst("q_unver"),
+             record("q_ans", "How did net income change?", "Increased", "From 683000000 to 734000000 USD.", ev)]
+    p6 = tmp6 / "root" / "baseline" / "qwen" / "c0ffee.jsonl"
+    p6.parent.mkdir(parents=True)
+    p6.write_text("\n".join(json.dumps(r) for r in recs6) + "\n", encoding="utf-8")
+    v3_args = dict(detect_scope="answer", calc_check=True, format_check=True)
+    dc = run_guard.process_file(p6, args_for(tmp6, dry_run=True, challenge_abstentions=True, **v3_args), None,
+                                fake_detect, "fake-detector")
+    check("challenge dry run: 4 abstentions would be challenged, none retried",
+          dc["would challenge"] == 4 and dc["would retry"] == 0)
+    gen6 = FakeGenerator({"q_ok": "734000000 USD", "q_flag": "999999 USD", "q_again": "Insufficient evidence",
+                          "q_unver": "42"})
+    run_guard.process_file(p6, args_for(tmp6, challenge_abstentions=True, **v3_args), gen6, fake_detect, "fake-detector")
+    o6 = {r["example_id"]: r for r in run_guard.read_latest(tmp6 / "out" / "guard" / "qwen" / "c0ffee.jsonl")}
+    ch = {q: (o6[q]["guard"]["final_attempt"], o6[q]["generations"][-1].get("challenge", {}).get("rejected"))
+          for q in ("q_ok", "q_flag", "q_again", "q_unver")}
+    check("challenge: a supported answer replaces the abstention", ch["q_ok"] == (2, None)
+          and o6["q_ok"]["guard"]["stop_reason"] == "challenge_accepted" and o6["q_ok"]["guard"]["answer_changed"])
+    check("challenge: flagged, abstaining-again and unverified answers are rejected; the abstention stays",
+          ch["q_flag"] == (1, "flagged") and ch["q_again"] == (1, "abstained_again")
+          and ch["q_unver"] == (1, "unverified_number"))
+    check("challenge: one extra call per abstention, none for answers",
+          [o6[q]["llm_calls"] for q in ("q_ok", "q_ans")] == [2, 1] and not o6["q_ans"]["guard"]["challenged"])
+    ch_prompt = next(c[0] for c in gen6.calls if '"q_ok"' in c[0])
+    check("challenge prompt: previous answer and the a1 text", CHALLENGE_PROBLEM in ch_prompt
+          and ch_prompt.endswith("Return the final JSON answer."))
+    check("challenge: settings recorded",
+          o6["q_ok"]["guard"]["challenge_abstentions"] == run_guard.CHALLENGE_REPROMPT_VERSION)
+    try:
+        run_guard.process_file(p6, args_for(tmp6, dry_run=True, challenge_abstentions=True), None,
+                               fake_detect, "fake-detector")
+        check("challenge refused without --detect-scope answer", False)
+    except SystemExit:
+        check("challenge refused without --detect-scope answer", True)
 
     # The export zip layout (scripts/analysis/export_records.py): records/<family>/C1.jsonl.
     export = tmp / "export"

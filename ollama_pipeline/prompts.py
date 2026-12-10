@@ -247,6 +247,31 @@ FORMAT_PROBLEM = (
     'put an object, a list or a formula in "answer": compute the value, and write several values '
     'in one string. "explanation" must be a quoted string.')
 FORMAT_RETRY_INSTRUCTION = "Answer again using only the evidence above.\nReturn the final JSON answer."
+
+# a1  (run_guard.py --challenge-abstentions) attempt 1 abstained although evidence was retrieved:
+#     root prompt + the previous answer + a reminder of where the values may be + an instruction
+#     to answer again (abstaining again is allowed), ending with the root prompt's closing line.
+CHALLENGE_REPROMPT_VERSION = "a1"
+CHALLENGE_PROBLEM = (
+    "You answered that the evidence is insufficient. Check the evidence above once more: the values "
+    "you need may be listed under another name or date, or may follow from their components (market "
+    "capitalization = stock price * outstanding shares, a ratio from its two parts, a change between "
+    "two periods). Values stated in the question are given facts. If the evidence and the question "
+    'really do not contain what is needed, answer "Insufficient evidence" again.')
+CHALLENGE_INSTRUCTION = ("Answer again using only the evidence above and the values given in the question.\n"
+                         "Return the final JSON answer.")
+
+
+def challenge_reprompt(prompt: str, previous: dict) -> str:
+    """Retry prompt for an abstention (a1). previous: the root code's generation dict."""
+    import json
+    parsed = previous.get("parsed_answer") or {}
+    if parsed.get("parse_status") == "json":
+        prev = json.dumps({"explanation": parsed.get("explanation", ""), "answer": parsed.get("answer", "")},
+                          ensure_ascii=False)
+    else:
+        prev = (previous.get("text") or "").strip()[:2000] or "(empty)"
+    return f"{prompt}\n\nYour previous answer:\n{prev}\n\n{CHALLENGE_PROBLEM}\n\n{CHALLENGE_INSTRUCTION}"
 EXTERNAL_RETRY_INSTRUCTION = (
     "Answer again using only the evidence above. Fix or remove the unsupported parts of your "
     "previous answer; do not repeat an unsupported claim in other words. If the evidence is "

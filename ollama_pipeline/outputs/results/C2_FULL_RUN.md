@@ -229,13 +229,17 @@ of wrong answers among C1's answered, graded answers is 35% (Qwen), 43% (Phi) an
 
 ### Cost (per eligible question)
 
-| Model | Model calls | Output tokens | Generation s | Detection s | Seconds per correct answer |
-| --- | --- | --- | --- | ---: | --- |
-| Qwen | 1.00 -> 1.94 | 457 -> 820 | 4.00 -> 7.43 | 0.10 | 9.1 -> 18.0 |
-| Phi | 1.00 -> 1.63 | 242 -> 372 | 1.95 -> 3.00 | 0.07 | 5.5 -> 10.1 |
-| Llama | 1.00 -> 1.81 | 344 -> 645 | 2.26 -> 4.32 | 0.08 | 9.0 -> 18.8 |
+| Model | Model calls | Input tokens | Output tokens | Generation s | Detection s | Seconds per question: median / p95 | Seconds per correct answer |
+| --- | --- | --- | --- | --- | ---: | --- | --- |
+| Qwen | 1.00 -> 1.94 | 1,425 -> 2,982 | 457 -> 820 | 4.00 -> 7.43 | 0.10 | 2.7 / 7.0 -> 5.2 / 18.9 | 9.1 -> 18.0 |
+| Phi | 1.00 -> 1.63 | 1,222 -> 1,996 | 242 -> 372 | 1.95 -> 3.00 | 0.07 | 1.3 / 3.1 -> 2.3 / 6.3 | 5.5 -> 10.1 |
+| Llama | 1.00 -> 1.81 | 1,260 -> 2,296 | 344 -> 645 | 2.26 -> 4.32 | 0.08 | 1.4 / 2.9 -> 2.4 / 8.2 | 9.0 -> 18.8 |
 
-Generation seconds are the A40 model time of each call; C2's seconds per correct answer include detection.
+All per eligible question, C1 -> C2. Generation seconds are the A40 model time of each call (C1's
+attempt 1 as run by the team; C2's retries on the same GPU type); C2's seconds per question and per
+correct answer include detection. Retrieval and other pipeline time are not included. Every retry
+resends the full C1 prompt with the evidence, so input tokens grow with the retries: C2 v1 adds
+63-109% input tokens and 53-88% output tokens.
 
 ## 4. By task (consensus, C2 - C1)
 
@@ -340,12 +344,28 @@ for every c above 0.29 for Phi (47 / 163) and 0.16 for Llama (13 / 80); Qwen gai
 | Broken (C1 correct -> C2 not correct) | 112 -> 51 | 225 -> 56 | 91 -> 22 |
 | New abstentions (C1 answered) | 258 -> 146 | 521 -> 266 | 235 -> 103 |
 | ... that replaced a wrong answer | 48% -> 54% (79) | 45% -> 74% (196) | 51% -> 69% (71) |
-| Model calls per eligible question | 1.94 -> 1.17 | 1.63 -> 1.19 | 1.81 -> 1.27 |
-| Seconds per correct answer (C1: 9.1 / 5.5 / 9.0) | 18.0 -> 10.6 | 10.1 -> 6.5 | 18.8 -> 11.0 |
 
 Base rates of wrong answers among C1's answered, graded answers: 35% (Qwen), 43% (Phi), 49% (Llama).
 Qwen's fixes are mostly wrong -> correct (51; v1: 27). Phi's non-abstaining retries still add errors
 (correct -> wrong 17, review -> wrong 23), as in v1.
+
+### Cost (per eligible question)
+
+| Model | System | Model calls | Input tokens | Output tokens | Generation s | Detection s | Seconds per question: median / p95 | Seconds per correct answer |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| Qwen | C1 | 1.00 | 1,425 | 457 | 4.00 | - | 2.7 / 7.0 | 9.1 |
+| | C2 v1 | 1.94 | 2,982 | 820 | 7.43 | 0.10 | 5.2 / 18.9 | 18.0 |
+| | C2 v2 | 1.17 | 1,671 | 523 | 4.62 | 0.04 | 3.0 / 10.1 | 10.6 |
+| Phi | C1 | 1.00 | 1,222 | 242 | 1.95 | - | 1.3 / 3.1 | 5.5 |
+| | C2 v1 | 1.63 | 1,996 | 372 | 3.00 | 0.07 | 2.3 / 6.3 | 10.1 |
+| | C2 v2 | 1.19 | 1,408 | 274 | 2.20 | 0.04 | 1.6 / 3.8 | 6.5 |
+| Llama | C1 | 1.00 | 1,260 | 344 | 2.26 | - | 1.4 / 2.9 | 9.0 |
+| | C2 v1 | 1.81 | 2,296 | 645 | 4.32 | 0.08 | 2.4 / 8.2 | 18.8 |
+| | C2 v2 | 1.27 | 1,537 | 413 | 2.73 | 0.03 | 1.7 / 4.2 | 11.0 |
+
+Measured as in section 3. Over C1, v2 adds 15-22% input tokens, 13-20% output tokens and 15-22% time
+per question (v1: 63-109%, 53-88% and 58-94%); the 95th percentile of the time per question rises
+23-45% (v1: 105-183%), because only the 13-17% of questions that are retried take longer.
 
 ### What v2 shows
 
@@ -360,7 +380,8 @@ Qwen's fixes are mostly wrong -> correct (51; v1: 27). Phi's non-abstaining retr
    lenient phi_0.5 now improves.
 3. **Abstentions are better aimed, and Qwen's retries correct more.** 54-74% of the new abstentions
    replace a wrong answer, well above each model's base rate; Qwen fixes 60 answers and breaks 51.
-4. **The cost is small.** 1.17-1.27 model calls per question instead of 1.63-1.94.
+4. **The cost is small.** 1.17-1.27 model calls per question instead of 1.63-1.94; 15-22% more
+   input tokens and time per question than C1, against 58-109% in v1.
 5. **keep_answer repeats v1's pattern.** On top of v2 it gives Qwen the best accuracy, 44.7%
    (+46 correct, -44 wrong, both significant), changes nothing significant for Llama and hurts Phi
    (+33 wrong).
@@ -388,8 +409,9 @@ Qwen's fixes are mostly wrong -> correct (51; v1: 27). Phi's non-abstaining retr
 6. **Keeping the answer when a retry abstains is model dependent.** It gives Qwen a small, significant
    gain on both counts (+20 correct, -23 wrong), changes nothing significant for Llama, and hurts Phi
    (+53 wrong): Phi's non-abstaining retries add calculation errors.
-7. **C2 roughly doubles the cost.** Flagged questions use 2.6-2.8 attempts on average; the detector
-   itself adds under 0.1 s per question.
+7. **C2 roughly doubles the cost.** Flagged questions use 2.6-2.8 attempts on average, and each
+   retry resends the full prompt: input tokens grow by 63-109% and the time per question by 58-94%;
+   the detector itself adds under 0.1 s per question.
 8. **C2 v2 (section 5) addresses findings 1, 2, 3 and 7.** Checking only the answer field, with the
    calculation check, keeps accuracy close to C1 and improves phi_1 significantly for all three
    models, at 1.2-1.3 model calls per question.

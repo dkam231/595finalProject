@@ -5,8 +5,8 @@ C2 adds a LettuceDetect hallucination check with re-prompting on top of the team
 still called `guard`: the `guard/` folders, `system: "guard"`, `run_guard.py`, `grade_guard.py`.) All numbers below are from
 the full run (4,439 eligible questions per model) unless marked otherwise. Sections 1-4 describe C2
 as first run (v1); section 5 describes **C2 v2**, which checks only the answer field and clears
-numbers the answer accounts for. The earlier oracle-evidence runs on the 100-question subset are in
-[README.md](README.md).
+numbers the answer accounts for; section 6 describes **C2 v3**, v2 plus a format check, the final
+version. The earlier oracle-evidence runs on the 100-question subset are in [README.md](README.md).
 
 ## 1. Setup
 
@@ -385,7 +385,125 @@ per question (v1: 63-109%, 53-88% and 58-94%); the 95th percentile of the time p
    (+46 correct, -44 wrong, both significant), changes nothing significant for Llama and hurts Phi
    (+33 wrong).
 
-## 6. Findings (C2 v1)
+## 6. C2 v3: v2 plus a format check (final version)
+
+In v2, none of the C1 answers that the graders cannot read (`missing_final`, section 3) was
+repaired: of Llama's 184, 137 passed as abstentions because the raw output contains "insufficient
+evidence" (the abstention test looked at the whole output when the JSON did not parse), 31 were
+retried but the accepted retry was still unreadable, 6 were not flagged and 10 had no evidence. v3
+adds `--format-check` (`run_guard.py`, retry prompt `prompts` f1):
+
+- An answer in which the graders' extractor (root `grading.extract_final_assertion`) finds no final
+  answer is retried with a format prompt (the raw output, then: `"answer"` must be one quoted string
+  or one number, not an object, list or formula) instead of being checked.
+- An abstention is what the graders read as one (`grading._ABSTAIN` on the extracted answer), and the
+  detector checks the extracted answer, not the raw output.
+- A retry in which the graders find no final answer does not pass (`invalid_retry: no_final_answer`).
+
+These rules come from the graders' extractor and from v2's two bugs, not from which answers are
+correct. In the dry run they marked exactly the expected answers as format errors (Qwen 0, Phi 4,
+Llama 174). Llama's other retries fell from about 698 to 513: v2 had checked Llama's raw JSON text
+when it did not parse, and flagged its syntax (`"evidence_ids": [`, `":`). Qwen (+4) and Phi (+15)
+retry a few more answers that v2 had passed as abstentions, such as one company's value plus
+"insufficient evidence" for another.
+
+### Results (consensus grader)
+
+| Model | Policy | Accuracy | Correct | Wrong | Review | Abstained | Precision |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen | C1 | 43.7% | 1,940 | 1,064 | 303 | 1,085 | 58.7% |
+| | C2 v2 | 43.9% | 1,949 | 941 | 271 | 1,231 | 61.7% |
+| | **C2 v3** | **43.9%** | 1,949 | 941 | 271 | 1,231 | 61.7% |
+| | C2 v3 keep_answer | 44.7% | 1,986 | 1,020 | 301 | 1,085 | 60.1% |
+| Phi | C1 | 35.3% | 1,568 | 1,186 | 528 | 1,125 | 47.8% |
+| | C2 v2 | 34.3% | 1,521 | 1,023 | 474 | 1,391 | 50.4% |
+| | **C2 v3** | **34.4%** | 1,525 | 1,007 | 475 | 1,404 | 50.7% |
+| | C2 v3 keep_answer | 35.1% | 1,560 | 1,208 | 515 | 1,128 | 47.5% |
+| Llama | C1 | 25.3% | 1,121 | 1,065 | 281 | 1,724 | 45.4% |
+| | C2 v2 | 25.0% | 1,108 | 985 | 269 | 1,827 | 46.9% |
+| | **C2 v3** | **25.1%** | 1,113 | 1,006 | 271 | 1,909 | 46.6% |
+| | C2 v3 keep_answer | 25.4% | 1,127 | 1,084 | 289 | 1,799 | 45.1% |
+
+C2 v3 - C1, paired bootstrap 95% CI over questions (2,000 resamples), with v2's phi_1 for comparison:
+
+| Model | Accuracy | Wrong / eligible | phi_1 (v3) | phi_1 (v2) |
+| --- | --- | --- | --- | --- |
+| Qwen | +0.0020 [-0.0027, +0.0065] | -0.0277 [-0.0331, -0.0228] | **+0.0297 [+0.0212, +0.0385]** | +0.0297 |
+| Phi | -0.0097 [-0.0133, -0.0063] | -0.0403 [-0.0475, -0.0336] | **+0.0306 [+0.0225, +0.0390]** | +0.0261 |
+| Llama | -0.0018 [-0.0045, +0.0007] | -0.0133 [-0.0189, -0.0083] | **+0.0115 [+0.0054, +0.0180]** | +0.0151 |
+
+| Model | System | Coverage | Selective accuracy | Risk | phi_0.5 | phi_1 | phi_2 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen | C1 | 0.745 | 0.587 | 0.322 | 0.317 | 0.197 | -0.042 |
+| | C2 v3 | 0.712 | 0.617 | 0.298 | 0.333 | 0.227 | 0.015 |
+| Phi | C1 | 0.739 | 0.478 | 0.361 | 0.220 | 0.086 | -0.181 |
+| | C2 v3 | 0.677 | 0.507 | 0.335 | 0.230 | 0.117 | -0.110 |
+| Llama | C1 | 0.556 | 0.454 | 0.432 | 0.133 | 0.013 | -0.227 |
+| | C2 v3 | 0.538 | 0.466 | 0.421 | 0.137 | 0.024 | -0.203 |
+
+v3 beats C1 for every c above 0.24 for Phi (43 / 179) and 0.14 for Llama (8 / 59); Qwen is ahead at
+any c. Qwen has no unreadable answers, so its v3 run equals v2.
+
+### The answers the graders could not read (C1 `missing_final` -> v3)
+
+| | Phi | Llama |
+| --- | ---: | ---: |
+| C1 answers with no readable final answer | 4 | 184 |
+| -> abstained | 3 | 75 |
+| -> correct | 1 | 5 |
+| -> wrong | 0 | 26 |
+| -> grader disagreement | 0 | 2 |
+| still unreadable (format retries failed, or no evidence: skipped) | 0 | 76 (66 + 10) |
+
+Most unreadable answers were meant abstentions (`"answer": insufficient evidence` without quotes).
+Pressed for a readable answer, Llama gave far more wrong answers (26) than correct ones (5). An
+unreadable answer scores 0 in phi_c and a wrong one -1, so these 26 lower Llama's phi_1 against v2
+although accuracy rises by 5 answers.
+
+### Detector and retries (v2 -> v3)
+
+| | Qwen | Phi | Llama |
+| --- | --- | --- | --- |
+| Precision of the attempt-1 flags | 0.652 -> 0.655 | 0.737 -> 0.743 | **0.655 -> 0.795** |
+| Recall | 0.274 -> 0.278 | 0.304 -> 0.315 | 0.372 -> 0.323 |
+| AUROC | 0.595 -> 0.597 | 0.613 -> 0.618 | 0.590 -> 0.623 |
+| Retried | 549 -> 553 | 623 -> 638 | 729 -> 687 |
+| A retry passed (answer replaced) | 388 -> 387 | 443 -> 409 | 315 -> 366 |
+| Mean attempts when retried | 2.40 -> 2.40 | 2.35 -> 2.42 | 2.65 -> 2.58 |
+| Invalid retries in v3: cut off / not JSON / no final answer | 3 / 1 / 0 | 1 / 17 / 0 | 21 / 30 / 98 |
+| Fixed / broken | 60 / 51 -> 59 / 50 | 9 / 56 -> 10 / 53 | 9 / 22 -> 13 / 21 |
+| New abstentions that replaced a wrong answer | 54% -> 54% | 74% -> 73% | 69% -> 71% |
+
+The detector rows cover C1's answered answers graded correct or wrong (section 2), so they exclude
+the unreadable answers; Llama's higher precision comes from no longer checking raw JSON text.
+
+### Cost (per eligible question)
+
+| Model | System | Model calls | Input tokens | Output tokens | Generation s | Detection s | Seconds per question: median / p95 | Seconds per correct answer |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| Qwen | C2 v2 | 1.17 | 1,671 | 523 | 4.62 | 0.04 | 3.0 / 10.1 | 10.6 |
+| | C2 v3 | 1.18 | 1,673 | 523 | 4.62 | 0.04 | 3.0 / 10.1 | 10.6 |
+| Phi | C2 v2 | 1.19 | 1,408 | 274 | 2.20 | 0.04 | 1.6 / 3.8 | 6.5 |
+| | C2 v3 | 1.20 | 1,426 | 279 | 2.24 | 0.04 | 1.6 / 4.0 | 6.6 |
+| Llama | C2 v2 | 1.27 | 1,537 | 413 | 2.73 | 0.03 | 1.7 / 4.2 | 11.0 |
+| | C2 v3 | 1.24 | 1,567 | 437 | 2.90 | 0.02 | 1.6 / 4.9 | 11.6 |
+
+C1 as in section 5. v3 costs about the same as v2.
+
+### What v3 shows
+
+1. **The format check repairs what v2 missed, but most of it was abstentions.** Of the 188 answers the
+   graders could not read, 112 are now readable: 78 abstentions, 6 correct, 26 wrong, 2 disputed.
+2. **Checking what the graders read also makes the detector more precise.** Llama's flags go from
+   0.655 to 0.795 precision once the raw JSON text of unparsed answers is no longer checked.
+3. **The net effect is small.** Against v2, phi_1 rises for Phi (+0.026 -> +0.031), falls slightly for
+   Llama (+0.015 -> +0.012; the intervals overlap) and is unchanged for Qwen; Llama's accuracy loss is
+   no longer significant. All three still improve phi_1 significantly over C1, at about the same cost
+   as v2.
+4. **v3 is the final version** because its rules follow the graders' extractor rather than which
+   answers are correct, and it removes v2's two bugs.
+
+## 7. Findings (C2 v1)
 
 1. **The detector is the bottleneck.** LettuceDetect's flags separate wrong from correct C1 answers
    only modestly (AUROC 0.65 Qwen, 0.59 Llama, 0.56 Phi). Most flagged spans are numbers, and it cannot
@@ -411,11 +529,11 @@ per question (v1: 63-109%, 53-88% and 58-94%); the 95th percentile of the time p
 7. **C2 roughly doubles the cost.** Flagged questions use 2.6-2.8 attempts on average, and each
    retry resends the full prompt: input tokens grow by 63-109% and the time per question by 58-94%;
    the detector itself adds under 0.1 s per question.
-8. **C2 v2 (section 5) addresses findings 1, 2, 3 and 7.** Checking only the answer field, with the
-   calculation check, keeps accuracy close to C1 and improves phi_1 significantly for all three
-   models, at 1.2-1.3 model calls per question.
+8. **C2 v2 and v3 (sections 5 and 6) address findings 1, 2, 3 and 7.** Checking only the answer
+   field, with the calculation check (and in v3 the format check), keeps accuracy close to C1 and
+   improves phi_1 significantly for all three models, at 1.2-1.3 model calls per question.
 
-## 7. Caveats
+## 8. Caveats
 
 - Consensus counts grader disagreements as not correct (its low end); `report-consensus.csv` also has
   the high end.
@@ -430,12 +548,13 @@ per question (v1: 63-109%, 53-88% and 58-94%); the 95th percentile of the time p
   spans) use the graded verdicts, so choosing the answer-field check and the calculation check from
   them is a choice made on the test questions, and v2's gain over v1 is likely optimistic. The
   abstention rule came from the dry run's detector output, not from the grades. Confirming v2 needs
-  questions not used to design it.
+  questions not used to design it. v3's format check follows the graders' extractor and was found
+  from the outcome counts (which answers cannot be read), not from which answers are correct.
 
-## 8. Files and commands
+## 9. Files and commands
 
-On Great Lakes, under `ollama_pipeline/outputs/external/` (not in git); C2 v2's files have the same
-layout under `outputs/external/v2/`:
+On Great Lakes, under `ollama_pipeline/outputs/external/` (not in git); C2 v2's and v3's files have the
+same layout under `outputs/external/v2/` and `outputs/external/v3/`:
 
 | Path | Contents |
 | --- | --- |
@@ -455,7 +574,8 @@ python analysis/c2_metrics.py --export $B                                       
 python analysis/threshold_sweep.py --export $B                                                       # threshold sweep
 python analysis/calc_check_eval.py --export $B                                                       # section 5 calculation check
 # C2 v2: the same jobs with DETECT_SCOPE=answer,CALC_CHECK=1,OUT_DIR=outputs/external/v2 (cluster/README.md),
-# then the analysis scripts with --guard-root / --grading / --out-dir under outputs/external/v2
+# C2 v3: add FORMAT_CHECK=1 with OUT_DIR=outputs/external/v3;
+# then the analysis scripts with --guard-root / --grading / --out-dir under that folder
 ```
 
 `$B` is the unpacked export, `$C` the cluster config ([cluster/README.md](../../cluster/README.md)).

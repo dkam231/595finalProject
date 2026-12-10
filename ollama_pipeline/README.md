@@ -74,7 +74,7 @@ Open questions and findings that need team decisions are collected in [`DISCUSSI
     │   └── test_lettucedetect.py  #   LettuceDetect sanity check (loads, uses the GPU)
     ├── analysis/
     │   ├── analyze_baseline_detection.py  # LettuceDetect on saved Config 1 answers: flag rates
-    │   ├── analyze_guard.py       # C2 vs C1: accuracy, McNemar, transitions, by task, keep_answer
+    │   ├── analyze_guard.py       # C2 vs C1: accuracy, phi_c, McNemar, transitions, by task, keep_answer, fail_closed
     │   ├── c2_metrics.py          # selective answering (phi_c), bootstrap CIs, detector P/R/AUROC, retries, cost
     │   ├── threshold_sweep.py     # C2 at higher detector thresholds, from the saved run
     │   └── calc_check_eval.py     # calculation check and answer-field-only flags, from the saved run
@@ -802,7 +802,7 @@ export zip; add `--guard-root`, `--grading` and `--out-dir` under `outputs/exter
 
 | Command | Writes to `outputs/external/analysis/` |
 |---|---|
-| `python analysis/analyze_guard.py --export PATH` | `metrics.csv` (C1, C2, keep_answer), `mcnemar.csv`, `transitions.csv`, `by_task.csv` |
+| `python analysis/analyze_guard.py --export PATH` | `metrics.csv` (C1, C2, keep_answer, fail_closed; phi_c), `mcnemar.csv`, `phi.csv` (phi_1 vs C1 with bootstrap CIs), `transitions.csv`, `by_task.csv` |
 | `python analysis/c2_metrics.py --export PATH` | `answers.csv` (coverage, risk, phi_c), `deltas.csv` (bootstrap CIs), `detector.csv`, `retries.csv`, `cost.csv` |
 | `python analysis/threshold_sweep.py --export PATH` | `threshold_sweep.csv`: retry rate and detector P/R at thresholds 0.5-0.99 |
 | `python analysis/calc_check_eval.py --export PATH` | `calc_check.csv`, `calc_check_samples.jsonl`: calculation check and answer-field-only flags |

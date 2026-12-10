@@ -490,6 +490,50 @@ the unreadable answers; Llama's higher precision comes from no longer checking r
 
 C1 as in section 5. v3 costs about the same as v2.
 
+### Fail-closed: abstain when no retry passes
+
+As run, a flagged answer whose retries all fail (still flagged, unreadable, cut off) keeps attempt 1,
+the C1 answer: the guard fails open. *fail_closed* abstains instead. Only the choice of final answer
+changes; the retries are the same (temperature 0, same prompts), so simulating it from the v3 records
+(`analysis/analyze_guard.py`) gives what a run would give. An abstention scores 0 in accuracy and
+phi_c, so the policy trades the correct answers among these for the wrong ones.
+
+| Model | Policy | Accuracy | Correct | Wrong | Review | Abstained | Precision | phi_0.5 | phi_1 | phi_2 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen | C1 | 43.7% | 1,940 | 1,064 | 303 | 1,085 | 58.7% | 0.317 | 0.197 | -0.042 |
+| | C2 v3 | 43.9% | 1,949 | 941 | 271 | 1,231 | 61.7% | 0.333 | 0.227 | 0.015 |
+| | C2 v3 fail_closed | 42.3% | 1,878 | 879 | 238 | 1,397 | 62.7% | 0.324 | 0.225 | 0.027 |
+| Phi | C1 | 35.3% | 1,568 | 1,186 | 528 | 1,125 | 47.8% | 0.220 | 0.086 | -0.181 |
+| | C2 v3 | 34.4% | 1,525 | 1,007 | 475 | 1,404 | 50.7% | 0.230 | 0.117 | -0.110 |
+| | C2 v3 fail_closed | 33.1% | 1,469 | 891 | 418 | 1,633 | 52.9% | 0.231 | 0.130 | -0.070 |
+| Llama | C1 | 25.3% | 1,121 | 1,065 | 281 | 1,724 | 45.4% | 0.133 | 0.013 | -0.227 |
+| | C2 v3 | 25.1% | 1,113 | 1,006 | 271 | 1,909 | 46.6% | 0.137 | 0.024 | -0.203 |
+| | C2 v3 fail_closed | 23.8% | 1,058 | 840 | 237 | 2,230 | 49.6% | 0.144 | 0.049 | -0.140 |
+
+phi_1 minus C1's, paired bootstrap 95% CI: fail_closed **+0.0277 [+0.0178, +0.0374]** (Qwen),
+**+0.0442 [+0.0342, +0.0538]** (Phi), **+0.0365 [+0.0275, +0.0455]** (Llama), against +0.0297,
++0.0306 and +0.0115 for v3 as run. Against C1, fail_closed removes 17%, 25% and 21% of the wrong
+answers (185, 295 and 225) and loses 1.4, 2.2 and 1.4 accuracy points (McNemar p < 0.001 for both).
+
+The answers it turns into abstentions (kept after failed retries):
+
+| | Qwen | Phi | Llama |
+| --- | ---: | ---: | ---: |
+| Kept after failed retries | 166 | 229 | 321 |
+| ... correct | 71 | 56 | 55 |
+| ... wrong | 62 | 116 | 166 |
+| ... grader disagreement | 33 | 57 | 34 |
+| ... unreadable (format retries failed) | 0 | 0 | 66 |
+| Wrong share of the graded ones | 47% | 67% | 75% |
+| fail_closed beats v3 for c above | 1.15 | 0.48 | 0.33 |
+
+Whether failing closed pays depends on how many of these answers are wrong. For Phi and Llama most
+are, so phi_1 rises well above v3's. For Qwen about half are correct, so fail_closed only pays when a
+wrong answer costs more than a correct one gains (phi_2 0.015 -> 0.027, phi_1 slightly lower). The two
+policies are two operating points of the same run, fail-open keeping accuracy and fail-closed
+removing more wrong answers; choosing one per model from these numbers would tune on the test
+questions.
+
 ### What v3 shows
 
 1. **The format check repairs what v2 missed, but most of it was abstentions.** Of the 188 answers the
@@ -502,6 +546,9 @@ C1 as in section 5. v3 costs about the same as v2.
    as v2.
 4. **v3 is the final version** because its rules follow the graders' extractor rather than which
    answers are correct, and it removes v2's two bugs.
+5. **Failing closed is the reliability-first operating point.** Abstaining when no retry passes
+   removes 17-25% of C1's wrong answers at a cost of 1.4-2.2 accuracy points, and raises phi_1 to
+   +0.044 (Phi) and +0.037 (Llama); for Qwen it pays only when wrong answers are costly.
 
 ## 7. Findings (C2 v1)
 
@@ -537,8 +584,9 @@ C1 as in section 5. v3 costs about the same as v2.
 
 - Consensus counts grader disagreements as not correct (its low end); `report-consensus.csv` also has
   the high end.
-- keep_answer is a simulation (section 3). phi_c is not one of the team's metrics; it is computed
-  from the same verdicts.
+- keep_answer and fail_closed are simulations (sections 3 and 6); fail_closed changes only which
+  attempt is final, so a run would give the same answers. phi_c is not one of the team's metrics; it
+  is computed from the same verdicts.
 - The by-task results describe where C2 acts; choosing the tasks to apply C2 to from them would tune
   the method on the test questions.
 - Evidence support (HHEM) is not measured: `evaluation.py` supports it, but no HHEM checkpoint was
@@ -561,7 +609,7 @@ same layout under `outputs/external/v2/` and `outputs/external/v3/`:
 | `guard/<model>/<cohort>.jsonl` | C2 records, root record format, `system: "guard"`, every attempt with its detection |
 | `grading/<model>/{qwen_judge,xverify,consensus}.jsonl`, `responses.jsonl` | One verdict per C2 record per grader; C2's frozen answers |
 | `grading/summary.csv`, `grading/report-<grader>.csv` | C1 vs C2 per model and grader; the team's report format (`grading.summarize`) for C1 and C2 |
-| `analysis/{metrics,mcnemar,transitions,by_task}.csv` | Sections 3 (policies, McNemar, transitions) and 4 |
+| `analysis/{metrics,mcnemar,phi,transitions,by_task}.csv` | Sections 3 (policies, McNemar, transitions) and 4; for v3 also fail_closed (section 6) |
 | `analysis/{answers,deltas,detector,retries,cost}.csv` | Section 2 (detector) and section 3 (selective answering, retries, cost) |
 | `analysis/threshold_sweep.csv` | Section 2 (raising the threshold) |
 | `analysis/calc_check.csv`, `calc_check_samples.jsonl` | Section 5 (calculation check on v1's spans) |

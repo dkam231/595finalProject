@@ -263,17 +263,15 @@ retry prompt, settings, number of retries, final-answer rule and grading are tho
 
 ### Choosing the change
 
-Three offline analyses on the saved v1 run (`analysis/threshold_sweep.py`,
-`analysis/calc_check_eval.py`), then a detection-only dry run, compare attempt-1 flags (retry rate =
-flagged / checked; precision and recall as in section 2):
+Attempt-1 flags (retry rate = flagged / checked; precision and recall as in section 2). The
+calculation check alone is applied to v1's saved spans (`analysis/calc_check_eval.py`), which gives
+its flags exactly:
 
 | Attempt-1 flags | Qwen: retry / P / R | Phi: retry / P / R | Llama: retry / P / R |
 | --- | --- | --- | --- |
 | v1 (answer + explanation) | 56.2% / 0.474 / 0.707 | 40.8% / 0.499 / 0.497 | 48.6% / 0.562 / 0.685 |
-| Calculation check | 45.1% / 0.498 / 0.571 | 33.7% / 0.528 / 0.427 | 41.9% / 0.584 / 0.613 |
-| Answer field only (estimate) | 13.7% / 0.515 / 0.214 | 15.5% / 0.630 / 0.259 | 20.0% / 0.550 / 0.261 |
-| Answer field + calculation check (estimate) | 9.5% / 0.569 / 0.164 | 11.9% / 0.717 / 0.217 | 17.6% / 0.554 / 0.230 |
-| **v2 as run** | **13.0% / 0.652 / 0.274** | **14.7% / 0.737 / 0.304** | **17.3% / 0.655 / 0.372** |
+| v1 + calculation check | 45.1% / 0.498 / 0.571 | 33.7% / 0.528 / 0.427 | 41.9% / 0.584 / 0.613 |
+| **v2: answer field only + calculation check** | **13.0% / 0.652 / 0.274** | **14.7% / 0.737 / 0.304** | **17.3% / 0.655 / 0.372** |
 
 - **Calculation check** (`calc_check.py`). A flagged span is cleared if every number in it is
   accounted for: in the evidence or the question (as written, rounded, truncated, or in thousands /
@@ -283,10 +281,11 @@ flagged / checked; precision and recall as in section 2):
   many wrong answers do correct arithmetic on the wrong values, and most spans left flagged contain
   no number at all (Qwen 4,088 of 5,558, Phi 2,387 of 3,791, Llama 3,442 of 5,241), mostly words of
   the explanation's reasoning.
-- **Answer field only.** The estimates keep the v1 spans that overlap the answer field. The real
-  detector on the answer field alone did better than estimated, after one fix: in the dry run it
-  flagged "Insufficient evidence" itself (Qwen 849 spans; 877 of Qwen's 1,434 flagged answers were C1
-  abstentions). An abstention makes no claim, so in v2 it passes unchecked.
+- **Answer field only.** LettuceDetect checks the answer field instead of answer + explanation, so
+  the explanation's reasoning is no longer flagged; the calculation check may still take its operands
+  from the explanation. One fix came from a detection-only dry run: on the answer field alone the
+  detector flagged "Insufficient evidence" itself (Qwen 849 spans; 877 of Qwen's 1,434 flagged
+  answers were C1 abstentions). An abstention makes no claim, so in v2 it passes unchecked.
 
 Options: `run_guard.py --detect-scope answer --calc-check` (defaults reproduce v1); output in
 `outputs/external/v2/`.
@@ -426,8 +425,9 @@ per question (v1: 63-109%, 53-88% and 58-94%); the 95th percentile of the time p
   the method on the test questions.
 - Evidence support (HHEM) is not measured: `evaluation.py` supports it, but no HHEM checkpoint was
   used in the team's runs either.
-- **v2 was designed after seeing v1's results on the same questions.** The offline analyses of
-  section 5 use the graded verdicts, so choosing the answer-field check and the calculation check from
+- **v2 was designed after seeing v1's results on the same questions.** The offline analyses used to
+  choose it (`analysis/calc_check_eval.py`, which also estimated the answer-field check from v1's
+  spans) use the graded verdicts, so choosing the answer-field check and the calculation check from
   them is a choice made on the test questions, and v2's gain over v1 is likely optimistic. The
   abstention rule came from the dry run's detector output, not from the grades. Confirming v2 needs
   questions not used to design it.
@@ -445,7 +445,7 @@ layout under `outputs/external/v2/`:
 | `analysis/{metrics,mcnemar,transitions,by_task}.csv` | Sections 3 (policies, McNemar, transitions) and 4 |
 | `analysis/{answers,deltas,detector,retries,cost}.csv` | Section 2 (detector) and section 3 (selective answering, retries, cost) |
 | `analysis/threshold_sweep.csv` | Section 2 (raising the threshold) |
-| `analysis/calc_check.csv`, `calc_check_samples.jsonl` | Section 5 (calculation check and answer-field estimates) |
+| `analysis/calc_check.csv`, `calc_check_samples.jsonl` | Section 5 (calculation check on v1's spans) |
 
 ```bash
 sbatch --export=ALL,MODE=full,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C cluster/guard.slurm                 # C2
@@ -453,7 +453,7 @@ sbatch --array=0 --export=ALL,MODE=grade,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C clus
 python analysis/analyze_guard.py --export $B                                                         # analysis
 python analysis/c2_metrics.py --export $B                                                            # more metrics
 python analysis/threshold_sweep.py --export $B                                                       # threshold sweep
-python analysis/calc_check_eval.py --export $B                                                       # section 5 estimates
+python analysis/calc_check_eval.py --export $B                                                       # section 5 calculation check
 # C2 v2: the same jobs with DETECT_SCOPE=answer,CALC_CHECK=1,OUT_DIR=outputs/external/v2 (cluster/README.md),
 # then the analysis scripts with --guard-root / --grading / --out-dir under outputs/external/v2
 ```

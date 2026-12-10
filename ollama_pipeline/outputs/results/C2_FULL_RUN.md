@@ -3,8 +3,10 @@
 C2 adds a LettuceDetect hallucination check with re-prompting on top of the team's final C1 answers
 (`calcrules-full-SjCv7juX`), and is graded with the same graders as C1. (In code and file names C2 is
 still called `guard`: the `guard/` folders, `system: "guard"`, `run_guard.py`, `grade_guard.py`.) All numbers below are from
-the full run (4,439 eligible questions per model) unless marked otherwise. The earlier oracle-evidence
-runs on the 100-question subset are in [README.md](README.md).
+the full run (4,439 eligible questions per model) unless marked otherwise. Sections 1-4 describe C2
+as first run (v1); section 5 describes **C2 v2**, which checks only the answer field and clears
+numbers the answer accounts for. The earlier oracle-evidence runs on the 100-question subset are in
+[README.md](README.md).
 
 ## 1. Setup
 
@@ -58,6 +60,28 @@ Precision, recall and F1 above depend on the threshold; AUROC shows whether any 
 much better.
 
 The detector is only modestly better than chance on this benchmark, and for Phi close to chance.
+
+**Raising the threshold** (simulated from the saved run with `analysis/threshold_sweep.py`). A span's
+confidence is the highest hallucination probability among its tokens, and LettuceDetect forms the
+spans before it filters them by min_confidence, so the saved spans give the attempt-1 flags at any
+threshold of 0.5 or more exactly. Retry rate = flagged / checked; precision and recall as in the
+table above (wrong answers among C1's answered answers graded correct or wrong):
+
+| Threshold | Qwen: retry rate / P / R | Phi: retry rate / P / R | Llama: retry rate / P / R |
+| --- | --- | --- | --- |
+| 0.5 (as run) | 56.2% / 0.474 / 0.707 | 40.8% / 0.499 / 0.497 | 48.6% / 0.562 / 0.685 |
+| 0.7 | 48.8% / 0.486 / 0.640 | 33.3% / 0.507 / 0.412 | 42.0% / 0.573 / 0.619 |
+| 0.9 | 35.7% / 0.503 / 0.503 | 20.8% / 0.501 / 0.256 | 30.2% / 0.575 / 0.463 |
+| 0.95 | 27.7% / 0.504 / 0.392 | 14.1% / 0.501 / 0.173 | 24.0% / 0.560 / 0.362 |
+
+A higher threshold lowers the retry rate (Qwen 56% -> 28% at 0.95; retries per eligible question
+0.94 -> 0.39), but precision hardly moves (Qwen 0.47 -> 0.50, Phi and Llama flat) while recall falls
+(Qwen 0.71 -> 0.39). The flags it removes belong to correct and wrong answers in about the same
+proportion: the detector is as confident about correct calculations as about wrong answers. A higher
+threshold is therefore a cost setting, not a better detector. Its effect on accuracy cannot be read
+from the saved run: at a higher threshold some retries would be prompted with fewer spans, and some
+earlier retries would pass that were never graded (the `approx` and `unknown` columns of
+`threshold_sweep.csv`); measuring it needs a rerun.
 
 ## 3. Overall results (consensus grader)
 
@@ -228,11 +252,125 @@ Correct / wrong / abstained.
 Under keep_answer, Qwen gains in FinancialTable (+10 correct, -13 wrong) and StockPrice (+7, -10);
 Phi loses in both (+27 and +21 wrong).
 
-## 5. Findings
+## 5. C2 v2: answer field only, with a calculation check
+
+Sections 2 and 3 show that the detector is the bottleneck. v2 changes only what counts as a flag; the
+retry prompt, settings, number of retries, final-answer rule and grading are those of v1.
+
+### Choosing the change
+
+Three offline analyses on the saved v1 run (`analysis/threshold_sweep.py`,
+`analysis/calc_check_eval.py`), then a detection-only dry run, compare attempt-1 flags (retry rate =
+flagged / checked; precision and recall as in section 2):
+
+| Attempt-1 flags | Qwen: retry / P / R | Phi: retry / P / R | Llama: retry / P / R |
+| --- | --- | --- | --- |
+| v1 (answer + explanation) | 56.2% / 0.474 / 0.707 | 40.8% / 0.499 / 0.497 | 48.6% / 0.562 / 0.685 |
+| Calculation check | 45.1% / 0.498 / 0.571 | 33.7% / 0.528 / 0.427 | 41.9% / 0.584 / 0.613 |
+| Answer field only (estimate) | 13.7% / 0.515 / 0.214 | 15.5% / 0.630 / 0.259 | 20.0% / 0.550 / 0.261 |
+| Answer field + calculation check (estimate) | 9.5% / 0.569 / 0.164 | 11.9% / 0.717 / 0.217 | 17.6% / 0.554 / 0.230 |
+| **v2 as run** | **13.0% / 0.652 / 0.274** | **14.7% / 0.737 / 0.304** | **17.3% / 0.655 / 0.372** |
+
+- **Calculation check** (`calc_check.py`). A flagged span is cleared if every number in it is
+  accounted for: in the evidence or the question (as written, rounded, truncated, or in thousands /
+  millions / billions), computed from such numbers that the answer writes just before it (+, -, *,
+  /, (a-b)/b, sums and means, also as a percentage), or a repeat of a verified value. Spans without
+  numbers stay flagged. On its own it is about as good as raising the threshold to 0.7 (section 2):
+  many wrong answers do correct arithmetic on the wrong values, and most spans left flagged contain
+  no number at all (Qwen 4,088 of 5,558, Phi 2,387 of 3,791, Llama 3,442 of 5,241), mostly words of
+  the explanation's reasoning.
+- **Answer field only.** The estimates keep the v1 spans that overlap the answer field. The real
+  detector on the answer field alone did better than estimated, after one fix: in the dry run it
+  flagged "Insufficient evidence" itself (Qwen 849 spans; 877 of Qwen's 1,434 flagged answers were C1
+  abstentions). An abstention makes no claim, so in v2 it passes unchecked.
+
+Options: `run_guard.py --detect-scope answer --calc-check` (defaults reproduce v1); output in
+`outputs/external/v2/`.
+
+### Results (consensus grader)
+
+| Model | Policy | Accuracy | Correct | Wrong | Review | Abstained | Precision |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen | C1 | 43.7% | 1,940 | 1,064 | 303 | 1,085 | 58.7% |
+| | C2 v1 | 41.9% | 1,861 | 916 | 273 | 1,342 | 61.0% |
+| | **C2 v2** | **43.9%** | 1,949 | 941 | 271 | 1,231 | 61.7% |
+| | C2 v2 keep_answer | 44.7% | 1,986 | 1,020 | 301 | 1,085 | 60.1% |
+| Phi | C1 | 35.3% | 1,568 | 1,186 | 528 | 1,125 | 47.8% |
+| | C2 v1 | 30.4% | 1,349 | 1,007 | 404 | 1,646 | 48.9% |
+| | **C2 v2** | **34.3%** | 1,521 | 1,023 | 474 | 1,391 | 50.4% |
+| | C2 v2 keep_answer | 35.0% | 1,555 | 1,219 | 510 | 1,125 | 47.3% |
+| Llama | C1 | 25.3% | 1,121 | 1,065 | 281 | 1,724 | 45.4% |
+| | C2 v1 | 23.5% | 1,041 | 948 | 246 | 1,955 | 46.6% |
+| | **C2 v2** | **25.0%** | 1,108 | 985 | 269 | 1,827 | 46.9% |
+| | C2 v2 keep_answer | 25.3% | 1,122 | 1,056 | 287 | 1,724 | 45.5% |
+
+C2 v2 - C1, paired bootstrap 95% CI over questions (2,000 resamples), with v1's phi_1 for comparison:
+
+| Model | Accuracy | Wrong / eligible | phi_1 (v2) | phi_1 (v1) |
+| --- | --- | --- | --- | --- |
+| Qwen | +0.0020 [-0.0027, +0.0065] | -0.0277 [-0.0331, -0.0225] | **+0.0297 [+0.0214, +0.0385]** | +0.0155 |
+| Phi | -0.0106 [-0.0142, -0.0070] | -0.0367 [-0.0439, -0.0297] | **+0.0261 [+0.0176, +0.0347]** | -0.0090 |
+| Llama | -0.0029 [-0.0054, -0.0005] | -0.0180 [-0.0230, -0.0135] | **+0.0151 [+0.0095, +0.0212]** | +0.0083 |
+
+| Model | System | Coverage | Selective accuracy | Risk | phi_0.5 | phi_1 | phi_2 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen | C1 | 0.745 | 0.587 | 0.322 | 0.317 | 0.197 | -0.042 |
+| | C2 v1 | 0.687 | 0.610 | 0.300 | 0.316 | 0.213 | 0.006 |
+| | C2 v2 | 0.712 | 0.617 | 0.298 | 0.333 | 0.227 | 0.015 |
+| Phi | C1 | 0.739 | 0.478 | 0.361 | 0.220 | 0.086 | -0.181 |
+| | C2 v1 | 0.622 | 0.489 | 0.365 | 0.191 | 0.077 | -0.150 |
+| | C2 v2 | 0.680 | 0.504 | 0.339 | 0.227 | 0.112 | -0.118 |
+| Llama | C1 | 0.556 | 0.454 | 0.432 | 0.133 | 0.013 | -0.227 |
+| | C2 v1 | 0.503 | 0.466 | 0.424 | 0.128 | 0.021 | -0.193 |
+| | C2 v2 | 0.532 | 0.469 | 0.417 | 0.139 | 0.028 | -0.194 |
+
+With the break-even cost of section 3 (correct answers lost / wrong answers removed), v2 beats C1
+for every c above 0.29 for Phi (47 / 163) and 0.16 for Llama (13 / 80); Qwen gains correct answers
+(+9) while removing 123 wrong ones, so it is ahead at any c. v1 needed c above 0.53, 1.22 and 0.68.
+
+### What the retries did (v1 -> v2)
+
+| | Qwen | Phi | Llama |
+| --- | --- | --- | --- |
+| Retried | 2,379 -> 549 | 1,735 -> 623 | 2,049 -> 729 |
+| A retry passed (answer replaced) | 865 -> 388 (71% of retried) | 797 -> 443 (71%) | 689 -> 315 (43%) |
+| Mean attempts when retried | 2.76 -> 2.40 | 2.61 -> 2.35 | 2.76 -> 2.65 |
+| Invalid retries in v2: cut off / not JSON | 3 / 1 | 0 / 16 | 9 / 47 |
+| Fixed (C1 not correct -> C2 correct) | 33 -> 60 | 6 -> 9 | 11 -> 9 |
+| Broken (C1 correct -> C2 not correct) | 112 -> 51 | 225 -> 56 | 91 -> 22 |
+| New abstentions (C1 answered) | 258 -> 146 | 521 -> 266 | 235 -> 103 |
+| ... that replaced a wrong answer | 48% -> 54% (79) | 45% -> 74% (196) | 51% -> 69% (71) |
+| Model calls per eligible question | 1.94 -> 1.17 | 1.63 -> 1.19 | 1.81 -> 1.27 |
+| Seconds per correct answer (C1: 9.1 / 5.5 / 9.0) | 18.0 -> 10.6 | 10.1 -> 6.5 | 18.8 -> 11.0 |
+
+Base rates of wrong answers among C1's answered, graded answers: 35% (Qwen), 43% (Phi), 49% (Llama).
+Qwen's fixes are mostly wrong -> correct (51; v1: 27). Phi's non-abstaining retries still add errors
+(correct -> wrong 17, review -> wrong 23), as in v1.
+
+### What v2 shows
+
+1. **A narrower check is a better detector.** Checking the answer field instead of the explanation's
+   reasoning, and clearing numbers the answer accounts for, cuts retries 3-4 times and raises the
+   precision of the flags from 0.47-0.56 to 0.65-0.74. Raising the threshold could not do this
+   (section 2): it lowered the retry rate without raising precision.
+2. **The accuracy loss is mostly gone, the reliability gain is larger.** Accuracy changes by +0.2
+   (Qwen, not significant), -1.1 (Phi) and -0.3 points (Llama), against -1.8, -4.9 and -1.8 in v1,
+   while wrong answers drop by 2.8, 3.7 and 1.8 points. phi_1 improves significantly for all three
+   models, about twice v1's gain for Qwen and Llama, and from no gain to +2.6 points for Phi; even the
+   lenient phi_0.5 now improves.
+3. **Abstentions are better aimed, and Qwen's retries correct more.** 54-74% of the new abstentions
+   replace a wrong answer, well above each model's base rate; Qwen fixes 60 answers and breaks 51.
+4. **The cost is small.** 1.17-1.27 model calls per question instead of 1.63-1.94.
+5. **keep_answer repeats v1's pattern.** On top of v2 it gives Qwen the best accuracy, 44.7%
+   (+46 correct, -44 wrong, both significant), changes nothing significant for Llama and hurts Phi
+   (+33 wrong).
+
+## 6. Findings (C2 v1)
 
 1. **The detector is the bottleneck.** LettuceDetect's flags separate wrong from correct C1 answers
    only modestly (AUROC 0.65 Qwen, 0.59 Llama, 0.56 Phi). Most flagged spans are numbers, and it cannot
-   verify computed or rounded values, so correct calculations are flagged too.
+   verify computed or rounded values, so correct calculations are flagged too. Raising the threshold
+   lowers the retry rate (Qwen 56% -> 28% at 0.95) without raising precision (0.47 -> 0.50).
 2. **Re-prompting with the flagged spans rarely corrects an answer.** Of the answers whose graded
    state changed, most became abstentions ("insufficient evidence"): Qwen 258 of 315, Phi 521 of
    593, Llama 235 of 268. Fixed answers (33, 6, 11) are far fewer than broken ones (112, 225, 91).
@@ -252,8 +390,11 @@ Phi loses in both (+27 and +21 wrong).
    (+53 wrong): Phi's non-abstaining retries add calculation errors.
 7. **C2 roughly doubles the cost.** Flagged questions use 2.6-2.8 attempts on average; the detector
    itself adds under 0.1 s per question.
+8. **C2 v2 (section 5) addresses findings 1, 2, 3 and 7.** Checking only the answer field, with the
+   calculation check, keeps accuracy close to C1 and improves phi_1 significantly for all three
+   models, at 1.2-1.3 model calls per question.
 
-## 6. Caveats
+## 7. Caveats
 
 - Consensus counts grader disagreements as not correct (its low end); `report-consensus.csv` also has
   the high end.
@@ -263,10 +404,16 @@ Phi loses in both (+27 and +21 wrong).
   the method on the test questions.
 - Evidence support (HHEM) is not measured: `evaluation.py` supports it, but no HHEM checkpoint was
   used in the team's runs either.
+- **v2 was designed after seeing v1's results on the same questions.** The offline analyses of
+  section 5 use the graded verdicts, so choosing the answer-field check and the calculation check from
+  them is a choice made on the test questions, and v2's gain over v1 is likely optimistic. The
+  abstention rule came from the dry run's detector output, not from the grades. Confirming v2 needs
+  questions not used to design it.
 
-## 7. Files and commands
+## 8. Files and commands
 
-On Great Lakes, under `ollama_pipeline/outputs/external/` (not in git):
+On Great Lakes, under `ollama_pipeline/outputs/external/` (not in git); C2 v2's files have the same
+layout under `outputs/external/v2/`:
 
 | Path | Contents |
 | --- | --- |
@@ -275,12 +422,18 @@ On Great Lakes, under `ollama_pipeline/outputs/external/` (not in git):
 | `grading/summary.csv`, `grading/report-<grader>.csv` | C1 vs C2 per model and grader; the team's report format (`grading.summarize`) for C1 and C2 |
 | `analysis/{metrics,mcnemar,transitions,by_task}.csv` | Sections 3 (policies, McNemar, transitions) and 4 |
 | `analysis/{answers,deltas,detector,retries,cost}.csv` | Section 2 (detector) and section 3 (selective answering, retries, cost) |
+| `analysis/threshold_sweep.csv` | Section 2 (raising the threshold) |
+| `analysis/calc_check.csv`, `calc_check_samples.jsonl` | Section 5 (calculation check and answer-field estimates) |
 
 ```bash
 sbatch --export=ALL,MODE=full,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C cluster/guard.slurm                 # C2
 sbatch --array=0 --export=ALL,MODE=grade,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C cluster/guard.slurm      # grading
 python analysis/analyze_guard.py --export $B                                                         # analysis
 python analysis/c2_metrics.py --export $B                                                            # more metrics
+python analysis/threshold_sweep.py --export $B                                                       # threshold sweep
+python analysis/calc_check_eval.py --export $B                                                       # section 5 estimates
+# C2 v2: the same jobs with DETECT_SCOPE=answer,CALC_CHECK=1,OUT_DIR=outputs/external/v2 (cluster/README.md),
+# then the analysis scripts with --guard-root / --grading / --out-dir under outputs/external/v2
 ```
 
 `$B` is the unpacked export, `$C` the cluster config ([cluster/README.md](../../cluster/README.md)).

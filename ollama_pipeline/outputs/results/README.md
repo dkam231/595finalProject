@@ -1,4 +1,10 @@
-# Results: Config 1 and Config 2 (100-question subset + 10 long-context questions)
+# Results: early Config 1 and Config 2 runs (oracle evidence, 100-question subset + 10 long-context questions)
+
+> **The final results are in [C2_FULL_RUN.md](C2_FULL_RUN.md):** C2 on the team's final C1 baseline
+> (`calcrules-full-SjCv7juX`, retrieved evidence, llama-server), all 4,439 eligible questions per
+> model, graded with the team's graders. This file documents the earlier runs with oracle evidence
+> and Ollama, which were used to develop Config 2; their settings (prompt v5, re-prompt r1,
+> normalization n1) differ from the final run's.
 
 Run notes for the evaluation. They describe **what was run and how Config 2 behaved**; accuracy and hallucination rates are left to the evaluation (manual review + HHEM-2.1-Open). Field reference: [README section 7](../../README.md#7-output-format); loader: [`samples/read_results.py`](../../samples/read_results.py).
 
@@ -106,9 +112,12 @@ Clear cases:
 - **Invalid citations** (cited IDs that match no evidence) are rare: at most 11 answers per model.
 - `gold` is a list; any gold answer can match.
 
-## 7. Not done yet
+## 7. Status since these runs
 
-- Full run on all 5,255 questions (about 8–9 h for Config 1 and about as long again for Config 2): only if the evaluation can use it.
-- Config 3 (multi-agent), to be run on the same subsets for pairing.
-- Manual review and answerability labels (`DISCUSSION.md` items 4 and 5).
-- Open Config 2 choices (`DISCUSSION.md` item 3): these results use the current defaults.
+- **Full runs:** the final runs use the root pipeline instead of these oracle runs. Config 1 and
+  Config 3 were run by teammates (`calcrules-full-SjCv7juX`); Config 2 was run on top of that
+  Config 1 with `run_guard.py`. Results: [C2_FULL_RUN.md](C2_FULL_RUN.md).
+- **Accuracy:** graded with the root `grading.py` (rules, Qwen judge, xVerify, consensus) instead of
+  exact match (section 6).
+- **Not done:** HHEM evidence support, manual review and answerability labels (`DISCUSSION.md` items 4
+  and 5) were not run on these or on the final results.

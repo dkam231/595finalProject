@@ -37,13 +37,14 @@ def enrich(out: Path) -> None:
         if g is None:
             r["guard"] = {"skipped": "baseline_status_excluded", "stop_reason": "skipped"}
             continue
-        first = {**r["generations"][0], "output_tokens": 10, "latency_s": 1.0,
+        first = {**r["generations"][0], "output_tokens": 10, "input_tokens": 100, "latency_s": 1.0,
                  "detection": {"needs_retry": g["flag"], "spans": [{"confidence": c} for c in g["spans"]]}}
         retries = [{"output_tokens": 20, "latency_s": 2.0, "invalid_retry": k,
                     "detection": {"needs_retry": True, "spans": []}} for k in g["invalid"]] or \
                   [{"output_tokens": 20, "latency_s": 2.0, "detection": {"needs_retry": False, "spans": []}}] * (g["attempts"] - 1)
         r["generations"] = [first] + retries
         r.update(llm_calls=g["attempts"], output_tokens=10 + 20 * (g["attempts"] - 1),
+                 input_tokens=100 + 150 * (g["attempts"] - 1),
                  generation_latency_s=1.0 + 2.0 * (g["attempts"] - 1))
         r["guard"] = {"skipped": None, "retried": g["attempts"] > 1, "stop_reason": g["stop"],
                       "final_attempt": g["final"], "answer_changed": g["changed"], "detection_latency_s": 0.5}
@@ -85,6 +86,11 @@ def run_tests():
     check("cost: calls 1 -> 1.8, tokens 10 -> 26, gen s 1 -> 2.6, detect 0.5",
           (c["c1_calls_per_q"], c["c2_calls_per_q"], c["c1_out_tokens_per_q"], c["c2_out_tokens_per_q"],
            c["c1_gen_s_per_q"], c["c2_gen_s_per_q"], c["c2_detect_s_per_q"]) == (1.0, 1.8, 10.0, 26.0, 1.0, 2.6, 0.5))
+    # q0..q4 attempts 1, 2, 3, 2, 1: input tokens (5 * 100 + 4 * 150) / 5 = 220; seconds per question
+    # C2 = generation (1 + 2 per retry) + detection 0.5: 1.5, 3.5, 5.5, 3.5, 1.5 -> p50 3.5, p95 5.1
+    check("cost: input tokens 100 -> 220, seconds p50 1 -> 3.5, p95 1 -> 5.1",
+          (c["c1_in_tokens_per_q"], c["c2_in_tokens_per_q"], c["c1_s_p50"], c["c2_s_p50"], c["c1_s_p95"],
+           c["c2_s_p95"]) == (100.0, 220.0, 1.0, 3.5, 1.0, 5.1))
     check("auroc on ties", cm.auroc(cm.np.array([1.0, 1.0]), cm.np.array([True, False])) == 0.5)
     check("csv files written", all((tmp / "analysis" / f"{n}.csv").exists() for n in res))
 

@@ -14,8 +14,9 @@ More metrics for C2 (the guard) against C1, from saved files only (no model; fin
              invalid retries by kind, mean attempts; and, per grader, among answers it changed: fixed
              (C1 not correct -> C2 correct), broken (C1 correct -> C2 not), and how many of the new
              abstentions replaced a wrong answer (abstention precision)
-  cost       per eligible question, C1 vs C2: model calls, output tokens, generation seconds, and
-             detection seconds; generation + detection seconds per correct answer
+  cost       per eligible question, C1 vs C2: model calls, input and output tokens, generation
+             seconds, and detection seconds; generation + detection seconds per correct answer; the
+             median and 95th percentile of the seconds per question (C2: generation + detection)
 
     python analysis/c2_metrics.py --export ~/baseline/export
         [--guard-root outputs/external] [--grading outputs/external/grading]
@@ -74,6 +75,8 @@ def guard_summary(guard_root: Path, model: str) -> dict:
                 "score": top(gens[0]) if gens and not g.get("skipped") else None,
                 "invalid": [x.get("invalid_retry") for x in gens[1:] if x.get("invalid_retry")],
                 "c1_out_tokens": (gens[0].get("output_tokens") or 0) if gens else 0,
+                "c1_in_tokens": (gens[0].get("input_tokens") or 0) if gens else 0,
+                "in_tokens": r.get("input_tokens") or 0,
                 "c1_gen_s": (gens[0].get("latency_s") or 0) if gens else 0,
                 "calls": r.get("llm_calls") or 0, "out_tokens": r.get("output_tokens") or 0,
                 "gen_s": r.get("generation_latency_s") or 0, "detect_s": g.get("detection_latency_s") or 0,
@@ -189,13 +192,20 @@ def cost_metrics(rows: list[dict]) -> dict:
     c1_calls = c2_calls - sum(max((r.get("attempts") or 1) - 1, 0) for r in ok)   # C2 = C1's calls + retries
     c1_tok = sum(r.get("c1_out_tokens", 0) for r in ok)
     c2_tok = sum(r.get("out_tokens", 0) for r in ok)
+    c1_in = sum(r.get("c1_in_tokens", 0) for r in ok)
+    c2_in = sum(r.get("in_tokens", 0) for r in ok)
+    c1_q = np.array([r.get("c1_gen_s", 0) for r in ok] or [0.0])
+    c2_q = np.array([r.get("gen_s", 0) + r.get("detect_s", 0) for r in ok] or [0.0])
     c1_s = sum(r.get("c1_gen_s", 0) for r in ok)
     c2_s = sum(r.get("gen_s", 0) for r in ok)
     det_s = sum(r.get("detect_s", 0) for r in ok)
     c1_ok, c2_ok = sum(r["c1"] == "match" for r in rows), sum(r["c2"] == "match" for r in rows)
     return {"eligible": n,
             "c1_calls_per_q": round(c1_calls / n, 3), "c2_calls_per_q": round(c2_calls / n, 3),
+            "c1_in_tokens_per_q": round(c1_in / n, 1), "c2_in_tokens_per_q": round(c2_in / n, 1),
             "c1_out_tokens_per_q": round(c1_tok / n, 1), "c2_out_tokens_per_q": round(c2_tok / n, 1),
+            "c1_s_p50": round(float(np.percentile(c1_q, 50)), 3), "c2_s_p50": round(float(np.percentile(c2_q, 50)), 3),
+            "c1_s_p95": round(float(np.percentile(c1_q, 95)), 3), "c2_s_p95": round(float(np.percentile(c2_q, 95)), 3),
             "c1_gen_s_per_q": round(c1_s / n, 3), "c2_gen_s_per_q": round(c2_s / n, 3),
             "c2_detect_s_per_q": round(det_s / n, 3),
             "c1_s_per_correct": round(c1_s / c1_ok, 3) if c1_ok else None,
@@ -258,10 +268,12 @@ def show(out: dict, grader: str = "consensus") -> None:
             print(f"  {r['model']:5s} {extra}")
     print("\n== cost per eligible question")
     for r in out["cost"]:
-        print(f"  {r['model']:5s} calls {r['c1_calls_per_q']} -> {r['c2_calls_per_q']}  out tokens "
+        print(f"  {r['model']:5s} calls {r['c1_calls_per_q']} -> {r['c2_calls_per_q']}  in tokens "
+              f"{r['c1_in_tokens_per_q']} -> {r['c2_in_tokens_per_q']}  out tokens "
               f"{r['c1_out_tokens_per_q']} -> {r['c2_out_tokens_per_q']}  gen s {r['c1_gen_s_per_q']} -> "
               f"{r['c2_gen_s_per_q']} (+ detect {r['c2_detect_s_per_q']})  s/correct {r['c1_s_per_correct']} -> "
-              f"{r['c2_s_per_correct']}")
+              f"{r['c2_s_per_correct']}  s/question p50 {r['c1_s_p50']} -> {r['c2_s_p50']}  "
+              f"p95 {r['c1_s_p95']} -> {r['c2_s_p95']}")
 
 
 def main(argv=None) -> None:

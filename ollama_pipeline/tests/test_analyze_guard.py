@@ -53,12 +53,22 @@ def build(tmp: Path) -> tuple[Path, Path]:
     return exp, out
 
 
+def mark_failed_retries(out: Path, qids: set) -> None:
+    """The guard retried these questions and no retry passed (it kept attempt 1)."""
+    path = out / "guard/qwen/c0ffee.jsonl"
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    for r in rows:
+        r["guard"] = {"retried": r["example_id"] in qids, "final_attempt": 1}
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
 def run_tests():
     tmp = Path(tempfile.mkdtemp())
     exp, out = build(tmp)
+    mark_failed_retries(out, {"q2"})                 # q2: wrong under C1 and the guard, retries failed
     ag.main(["--export", str(exp), "--grading", str(out / "grading"), "--models", "qwen",
              "--out-dir", str(tmp / "analysis")])
-    res = ag.analyze(gg.load_export(exp), out / "grading", ["qwen"])
+    res = ag.analyze(gg.load_export(exp), out / "grading", ["qwen"], out)
     checks = []
 
     def check(name, cond):
@@ -77,6 +87,18 @@ def run_tests():
     tr = {(r["c1"], r["guard"]): r["n"] for r in res["transitions"] if r["grader"] == "consensus"}
     check("transitions: wrong->correct 1, correct->abstained 1", tr == {("wrong", "correct"): 1, ("correct", "abstained"): 1})
     check("exact McNemar p", ag.mcnemar_exact(0, 6) == 0.03125 and ag.mcnemar_exact(3, 3) == 1.0)
+    check("fail_closed: q2's failed retries become an abstention (2 correct, 1 wrong, 2 abstained)",
+          (m["fail_closed"]["correct"], m["fail_closed"]["wrong"], m["fail_closed"]["abstained"]) == (2, 1, 2))
+    check("phi_1: C1 -0.2, guard 0, fail_closed +0.2",
+          (m["c1"]["phi_1"], m["guard"]["phi_1"], m["fail_closed"]["phi_1"]) == (-0.2, 0.0, 0.2))
+    phi = {r["policy"]: r for r in res["phi"]}
+    check("phi_1 deltas vs C1: guard +0.2, fail_closed +0.4, with CIs around them",
+          phi["guard"]["delta"] == 0.2 and phi["fail_closed"]["delta"] == 0.4
+          and phi["fail_closed"]["ci95_low"] <= 0.4 <= phi["fail_closed"]["ci95_high"]
+          and phi["fail_closed"]["retries_failed"] == 1)
+    no_guard = ag.analyze(gg.load_export(exp), out / "grading", ["qwen"], tmp / "nowhere")
+    check("fail_closed left out without guard records",
+          {r["policy"] for r in no_guard["metrics"]} == {"c1", "guard", "keep_answer"})
     check("csv files written", all((tmp / "analysis" / f"{n}.csv").exists() for n in res))
 
     width = max(len(n) for n, _ in checks)

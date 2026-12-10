@@ -15,7 +15,7 @@ the same.
   check). Retries fall to 13-17%, the flags are more precise, accuracy stays close to C1, and phi_1
   (a correct answer +1, a wrong one -1, an abstention 0) improves significantly for all three models.
   v2 was chosen after seeing v1's results on the same questions, so its gain over v1 is likely
-  optimistic (section 8).
+  optimistic ([section 8](#8-caveats)).
 - **v3 (final)** adds a format check that follows the graders' answer extractor: answers the graders
   cannot read are re-prompted for format, and abstentions are recognized as the graders read them.
   This fixes two v2 bugs, mostly affecting Llama's unreadable answers.
@@ -26,22 +26,40 @@ the same.
 
 C2 is a selective-answering layer: it improves reliability (fewer wrong answers) rather than
 accuracy, at about 1.2 model calls per question in v3. Its limits are the detector's precision and
-the small models' ability to fix an answer when re-prompted (section 7).
+the small models' ability to fix an answer when re-prompted ([section 7](#7-findings)).
 
-Each cell is Qwen / Phi / Llama, consensus grader, all 4,439 eligible questions per model; accuracy
-and phi_1 are differences from C1, n.s. = the 95% confidence interval includes 0.
+**What each version changes:**
 
-| Version | What changes | Retried | Accuracy vs C1 (points) | phi_1 vs C1 | Model calls per question |
-| --- | --- | --- | --- | --- | --- |
-| C1 (baseline) | The team's final answers; attempt 1 of every C2 version | - | - | - | 1.00 |
-| C2 v1 (sections 2-4) | LettuceDetect on answer + explanation; flagged answers re-prompted with the unsupported spans, up to 2 retries | 56% / 41% / 49% | -1.8 / -4.9 / -1.8 | +0.016 / -0.009 (n.s.) / +0.008 | 1.94 / 1.63 / 1.81 |
-| C2 v2 (section 5) | Answer field only; calculation check; abstentions pass unchecked | 13% / 15% / 17% | +0.2 (n.s.) / -1.1 / -0.3 | +0.030 / +0.026 / +0.015 | 1.17 / 1.19 / 1.27 |
-| **C2 v3, final (section 6)** | v2 + format check; abstentions and the detector use the graders' extracted answer | 13% / 15% / 16% | +0.2 (n.s.) / -1.0 / -0.2 (n.s.) | +0.030 / +0.031 / +0.012 | 1.18 / 1.20 / 1.24 |
-| v3 fail_closed (section 6) | Same run; abstain when no retry passes instead of keeping C1's answer (simulated exactly) | as v3 | -1.4 / -2.2 / -1.4 | +0.028 / +0.044 / +0.037 | as v3 |
-| Abstention challenge, pilot (section 6) | v3 + one retry for each C1 abstention, accepted only if it passes every check; first 1,500 records per model | 870 abstentions challenged | not run on the full set | - | - |
+| Version | What changes | Details |
+| --- | --- | --- |
+| C1 (baseline) | The team's final answers; attempt 1 of every C2 version | [Section 1](#1-setup) |
+| C2 v1 | LettuceDetect on the answer and its explanation; flagged answers are re-prompted with the unsupported spans, up to 2 retries | [Sections 2](#2-detector-flags-attempt-1), [3](#3-overall-results-consensus-grader), [4](#4-by-task-consensus-c2---c1) |
+| C2 v2 | Answer field only; the calculation check clears numbers the answer accounts for; abstentions pass unchecked | [Section 5](#5-c2-v2-answer-field-only-with-a-calculation-check) |
+| **C2 v3 (final)** | v2 + format check: unreadable answers are re-prompted for format; abstentions and the detector use the graders' extracted answer | [Section 6](#6-c2-v3-v2-plus-a-format-check-final-version) |
+| v3 fail_closed | The same run; when no retry passes, abstain instead of keeping C1's answer (simulated exactly) | [Fail-closed](#fail-closed-abstain-when-no-retry-passes) |
+| Abstention challenge (pilot) | v3 + one retry for each C1 abstention, accepted only if it passes every check; first 1,500 records per model, not run on the full set | [Abstention challenge](#abstention-challenge-pilot-not-adopted) |
 
-In the pilot the models abstained again 82-99% of the time; 15 new answers were accepted, 4 of them
-correct.
+**Results against C1** (consensus grader, all 4,439 eligible questions per model; accuracy and phi_1
+are differences from C1; n.s. = the 95% confidence interval includes 0; C1 makes 1.00 model call per
+question):
+
+| Model | Version | Retried | Accuracy vs C1 (points) | phi_1 vs C1 | Model calls per question |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen | [v1](#3-overall-results-consensus-grader) | 56.2% | -1.8 | +0.016 | 1.94 |
+| | [v2](#5-c2-v2-answer-field-only-with-a-calculation-check) | 13.0% | +0.2 (n.s.) | +0.030 | 1.17 |
+| | **[v3](#6-c2-v3-v2-plus-a-format-check-final-version)** | 13.1% | +0.2 (n.s.) | +0.030 | 1.18 |
+| | [v3 fail_closed](#fail-closed-abstain-when-no-retry-passes) | 13.1% | -1.4 | +0.028 | 1.18 |
+| Phi | [v1](#3-overall-results-consensus-grader) | 40.8% | -4.9 | -0.009 (n.s.) | 1.63 |
+| | [v2](#5-c2-v2-answer-field-only-with-a-calculation-check) | 14.7% | -1.1 | +0.026 | 1.19 |
+| | **[v3](#6-c2-v3-v2-plus-a-format-check-final-version)** | 15.0% | -1.0 | +0.031 | 1.20 |
+| | [v3 fail_closed](#fail-closed-abstain-when-no-retry-passes) | 15.0% | -2.2 | +0.044 | 1.20 |
+| Llama | [v1](#3-overall-results-consensus-grader) | 48.6% | -1.8 | +0.008 | 1.81 |
+| | [v2](#5-c2-v2-answer-field-only-with-a-calculation-check) | 17.3% | -0.3 | +0.015 | 1.27 |
+| | **[v3](#6-c2-v3-v2-plus-a-format-check-final-version)** | 16.3% | -0.2 (n.s.) | +0.012 | 1.24 |
+| | [v3 fail_closed](#fail-closed-abstain-when-no-retry-passes) | 16.3% | -1.4 | +0.037 | 1.24 |
+
+In the [abstention challenge pilot](#abstention-challenge-pilot-not-adopted) the models abstained
+again 82-99% of the time; 15 new answers were accepted out of 870 challenges, 4 of them correct.
 
 ## Overview
 
@@ -630,8 +648,8 @@ part of v3.
 
 ## 7. Findings
 
-Across the three versions; the per-version details are in "What v2 shows" and "What v3 shows"
-(sections 5 and 6).
+Across the three versions; the per-version details are in ["What v2 shows"](#what-v2-shows) and ["What v3 shows"](#what-v3-shows)
+(sections [5](#5-c2-v2-answer-field-only-with-a-calculation-check) and [6](#6-c2-v3-v2-plus-a-format-check-final-version)).
 
 1. **The detector is the bottleneck, and what it checks matters more than its threshold.** On the
    answer and its explanation (v1), LettuceDetect's flags separate wrong from correct C1 answers only
@@ -640,43 +658,43 @@ Across the three versions; the per-version details are in "What v2 shows" and "W
    answers. Raising the threshold lowers the retry rate (Qwen 56% -> 28% at 0.95) but not the
    precision (0.47 -> 0.50). Checking only the answer field and clearing the numbers it accounts for
    (v2) cuts retries to 13-17% and raises the precision to 0.65-0.74; checking what the graders read
-   (v3) raises Llama's to 0.80 (sections 2, 5 and 6).
+   (v3) raises Llama's to 0.80 (sections [2](#2-detector-flags-attempt-1), [5](#5-c2-v2-answer-field-only-with-a-calculation-check) and [6](#6-c2-v3-v2-plus-a-format-check-final-version)).
 2. **Re-prompting rarely corrects an answer; it mostly makes the model abstain.** In v1 most of the
    answers whose graded state changed became abstentions (Qwen 258 of 315, Phi 521 of 593, Llama 235
    of 268), and fixed answers (33, 6, 11) were far fewer than broken ones (112, 225, 91). An
    abstention contains no claim for the detector to flag, so it passes. C2 therefore works as
    selective answering: its gain is fewer wrong answers, not more correct ones. Only Qwen's retries
-   in v2 and v3 fix about as many answers as they break (59 and 50 in v3) (sections 3, 5 and 6).
+   in v2 and v3 fix about as many answers as they break (59 and 50 in v3) (sections [3](#3-overall-results-consensus-grader), [5](#5-c2-v2-answer-field-only-with-a-calculation-check) and [6](#6-c2-v3-v2-plus-a-format-check-final-version)).
 3. **With a more precise detector, selective answering pays without losing accuracy.** v1 cost
    1.8-4.9 accuracy points and improved phi_1 significantly only for Qwen (+0.016) and Llama
    (+0.008). v3 keeps accuracy within about 1 point of C1 (+0.2, -1.0, -0.2) while removing 2.8, 4.0
    and 1.3 points of wrong answers, and improves phi_1 significantly for all three models (+0.030,
    +0.031, +0.012). It beats C1 for any cost of a wrong answer for Qwen, and above 0.24 (Phi) and 0.14
    (Llama) times the value of a correct one. Because v2 was designed on v1's results for the same
-   questions, the gain over v1 is likely optimistic (section 8) (sections 3, 5 and 6).
+   questions, the gain over v1 is likely optimistic; see [section 8](#8-caveats) (sections [3](#3-overall-results-consensus-grader), [5](#5-c2-v2-answer-field-only-with-a-calculation-check) and [6](#6-c2-v3-v2-plus-a-format-check-final-version)).
 4. **How well the abstentions are aimed follows the detector's precision.** In v1 the new
    abstentions replaced a wrong answer 48% of the time for Qwen, well above its 35% base rate, but
    only 45% for Phi and 51% for Llama, close to their base rates of 43% and 49%; Phi, whose flags are
-   closest to chance, lost the most. In v3 the shares are 54%, 73% and 71% (sections 3, 5 and 6).
+   closest to chance, lost the most. In v3 the shares are 54%, 73% and 71% (sections [3](#3-overall-results-consensus-grader), [5](#5-c2-v2-answer-field-only-with-a-calculation-check) and [6](#6-c2-v3-v2-plus-a-format-check-final-version)).
 5. **The effect sits in the numerical tasks.** FinancialTable, StockPrice and MultiPriceTable
-   account for nearly all of v1's changes; NewsSentiment is almost untouched (section 4).
+   account for nearly all of v1's changes; NewsSentiment is almost untouched (section [4](#4-by-task-consensus-c2---c1)).
 6. **Keeping C1's answer when a retry abstains is model dependent.** keep_answer gives Qwen the best
    accuracy (44.7% on v2 and v3; +46 correct, -44 wrong against C1), changes nothing significant for
    Llama and hurts Phi, whose non-abstaining retries add calculation errors (+53 wrong in v1, +22 in
-   v3) (sections 3, 5 and 6).
+   v3) (sections [3](#3-overall-results-consensus-grader), [5](#5-c2-v2-answer-field-only-with-a-calculation-check) and [6](#6-c2-v3-v2-plus-a-format-check-final-version)).
 7. **The cost fell from about double to about a fifth more.** In v1 flagged questions used 2.6-2.8
    attempts and every retry resends the full prompt: 1.63-1.94 model calls per question, 63-109% more
    input tokens and 58-94% more time per question. v3 needs 1.18-1.24 model calls, about 15-22% more
-   input tokens and time; the detector itself adds under 0.1 s per question (sections 3, 5 and 6).
+   input tokens and time; the detector itself adds under 0.1 s per question (sections [3](#3-overall-results-consensus-grader), [5](#5-c2-v2-answer-field-only-with-a-calculation-check) and [6](#6-c2-v3-v2-plus-a-format-check-final-version)).
 8. **Failing closed is a second operating point of the same run.** Abstaining when no retry passes
    removes 17-25% of C1's wrong answers at a cost of 1.4-2.2 accuracy points, and raises phi_1 to
    +0.044 (Phi) and +0.037 (Llama). For Qwen about half of the answers it drops are correct, so it
-   pays only when a wrong answer costs more than a correct one gains (section 6).
+   pays only when a wrong answer costs more than a correct one gains ([fail-closed](#fail-closed-abstain-when-no-retry-passes)).
 9. **A retry cannot add what the model lacks.** Re-prompted with the same evidence, the same model
    rarely produces a better answer: challenged to look at the evidence again, the models
    abstain again 82-99% of the time (15 new answers out of 870 challenges, 4 of them correct), and
    pressed for a readable answer, Llama gives far more wrong answers than correct ones (26 vs 5). C2's
-   lever is deciding when not to answer, not making the model answer better (section 6).
+   lever is deciding when not to answer, not making the model answer better ([abstention challenge](#abstention-challenge-pilot-not-adopted), [unreadable answers](#the-answers-the-graders-could-not-read-c1-missing_final---v3)).
 
 ## 8. Caveats
 

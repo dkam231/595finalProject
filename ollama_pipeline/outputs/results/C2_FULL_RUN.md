@@ -534,6 +534,36 @@ policies are two operating points of the same run, fail-open keeping accuracy an
 removing more wrong answers; choosing one per model from these numbers would tune on the test
 questions.
 
+### Abstention challenge (pilot, not adopted)
+
+C2 never touches C1's abstentions, and many of them look unnecessary: all three models receive the
+same retrieved evidence for every question, and another model answers correctly from that same
+evidence for 91 (Qwen), 227 (Phi) and 725 (Llama) of the C1 abstentions that had evidence. These
+counts use the grades, so they only served to decide whether the idea was worth trying.
+
+`run_guard.py --challenge-abstentions` (prompts a1) gives an attempt-1 abstention one retry that
+reminds the model where the values may be (another name or date, or their components, such as
+market capitalization = stock price * outstanding shares) and still allows it to abstain again. The
+new answer replaces the abstention only if it is valid and readable, does not abstain, is not
+flagged, and every number in its answer field is accounted for (`calc_check.verify`). Pilot: v3 plus
+the challenge on the first 1,500 records per model (1,176 eligible questions), in
+`outputs/external/v4-pilot/`.
+
+| | Qwen | Phi | Llama |
+| --- | ---: | ---: | ---: |
+| Abstentions challenged | 214 | 243 | 413 |
+| ... abstained again | 195 (91%) | 242 (>99%) | 340 (82%) |
+| ... rejected: flagged | 6 | 0 | 1 |
+| ... rejected: cut off / not JSON | 0 / 0 | 1 / 0 | 37 / 33 |
+| ... accepted | 13 | 0 | 2 |
+| Accepted -> correct / wrong / grader disagreement | 4 / 7 / 2 | - | 0 / 2 / 0 |
+
+The models keep their abstentions: asked to look again, they abstain again 82-99% of the time, so
+the gate is rarely reached, and the few answers it accepts are more often wrong than correct. That
+another model answers these questions from the same evidence reflects a difference in ability, not
+something a retry of the same model recovers. The challenge was not run on the full set and is not
+part of v3.
+
 ### What v3 shows
 
 1. **The format check repairs what v2 missed, but most of it was abstentions.** Of the 188 answers the
@@ -549,6 +579,9 @@ questions.
 5. **Failing closed is the reliability-first operating point.** Abstaining when no retry passes
    removes 17-25% of C1's wrong answers at a cost of 1.4-2.2 accuracy points, and raises phi_1 to
    +0.044 (Phi) and +0.037 (Llama); for Qwen it pays only when wrong answers are costly.
+6. **Retries cannot recover unnecessary abstentions.** Challenged to look at the evidence again, the
+   models abstain again 82-99% of the time; a pilot accepted 15 new answers out of 870 challenges,
+   4 of them correct.
 
 ## 7. Findings (C2 v1)
 
@@ -613,6 +646,7 @@ same layout under `outputs/external/v2/` and `outputs/external/v3/`:
 | `analysis/{answers,deltas,detector,retries,cost}.csv` | Section 2 (detector) and section 3 (selective answering, retries, cost) |
 | `analysis/threshold_sweep.csv` | Section 2 (raising the threshold) |
 | `analysis/calc_check.csv`, `calc_check_samples.jsonl` | Section 5 (calculation check on v1's spans) |
+| `v4-pilot/` (same layout) | Section 6 (abstention challenge pilot: v3 + `CHALLENGE=1`, `LIMIT=1500`) |
 
 ```bash
 sbatch --export=ALL,MODE=full,BASELINE_ROOT=$B,CLUSTER_CONFIG=$C cluster/guard.slurm                 # C2

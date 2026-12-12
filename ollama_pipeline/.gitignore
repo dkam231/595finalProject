@@ -1,3 +1,3 @@
-# run_guard.py / check_alignment.py outputs on the root baseline (dry runs, alignment, guard results,
-# llama-server logs): large, shared outside git.
-outputs/external/
+# All local results: the oracle pipeline's runs and pilots, and run_guard.py / grading / analysis
+# outputs on the root baseline (outputs/external/). Large, shared outside git; see RESULTS.md.
+outputs/

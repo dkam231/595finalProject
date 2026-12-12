@@ -5,7 +5,7 @@ How to read the shared result records for evaluation (standard library only).
     python samples/read_results.py outputs/results    # the real runs
 
 Layout: <root>/<system>/<model folder>/<cohort_id>.jsonl, one record per line
-(README section 7). A file can hold an earlier "error" record and a later
+(docs/ORACLE_PIPELINE.md section 7). A file can hold an earlier "error" record and a later
 successful one for the same question: the LATEST record per question wins.
 
 eval_view() returns the fields evaluation needs:

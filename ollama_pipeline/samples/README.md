@@ -3,7 +3,7 @@
 Real outputs of Config 1 (`baseline`) and Config 2 (`guard`), in the shared record format, so the
 evaluation code can be written and tested before the final runs. **These are not experiment results.**
 
-Field reference: [README section 7](../README.md#7-output-format).
+Field reference: [ORACLE_PIPELINE section 7](../docs/ORACLE_PIPELINE.md#7-output-format).
 
 ## Contents
 
@@ -27,7 +27,7 @@ questions from the same subset file). Keep the sample out of `outputs/results` s
 
 ## Fields evaluation needs
 
-Paths are into one record (one JSON line). Complete field list: [README section 7](../README.md#7-output-format).
+Paths are into one record (one JSON line). Complete field list: [ORACLE_PIPELINE section 7](../docs/ORACLE_PIPELINE.md#7-output-format).
 
 | Purpose | Field | Notes |
 |---|---|---|

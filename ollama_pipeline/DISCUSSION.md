@@ -1,4 +1,11 @@
-# Team Discussion Items
+# Team Discussion Items (archived)
+
+**Archived.** This was the team's agenda during development, and all of its items have been decided.
+The final experiments ran on the root pipeline instead of the oracle pipeline discussed here: Config 1
+and Config 3 by teammates, and Config 2 with `run_guard.py` ([README](README.md), results in
+[RESULTS.md](RESULTS.md)). The oracle pipeline discussed here is in [docs/ORACLE_PIPELINE.md](docs/ORACLE_PIPELINE.md). The file is kept for the observations in items 4
+(answerable questions and gold quality), 10 (LettuceDetect on our data) and 11 (oracle context vs.
+retrieval).
 
 ## Agenda
 
@@ -6,7 +13,7 @@
 
 | Decision | Where |
 |---|---|
-| Long contexts are still given to the models (shortened to fit, see below); not handling them well is a limitation we report | `data.fit_contexts`, README 8.2 |
+| Long contexts are still given to the models (shortened to fit, see below); not handling them well is a limitation we report | `data.fit_contexts`, ORACLE_PIPELINE 8.2 |
 | Runs: all 5,255 non-Chart questions, the 100-question subset, and 10 extra long-context questions | `subsets/` |
 | Answers use the JSON format of the root code (`answer`, `explanation`, `evidence_ids`, `"insufficient evidence"`) | `answer_format.py` |
 
@@ -55,9 +62,9 @@ All three configurations answer the same questions with the same three local mod
 ## Current status
 
 - **Config 1** (`run_baseline.py`) and **Config 2** (`run_guard_oracle.py`) are implemented and tested on 20 mixed questions x 3 models (no failures, no truncation, all answers valid JSON). Final runs are next.
-- All configs write one shared record format (`records.py`), with the field names and folder layout of the root `evaluation.py` (README section 7).
+- All configs write one shared record format (`records.py`), with the field names and folder layout of the root `evaluation.py` (ORACLE_PIPELINE section 7).
 - Prompt **v5** is the proposed final version (item 2).
-- Every question can be run: we shorten very long contexts ourselves so Ollama never truncates (README 8.2).
+- Every question can be run: we shorten very long contexts ourselves so Ollama never truncates (ORACLE_PIPELINE 8.2).
 - **Config 3** exists in the root `systems.py` but is not yet ported (item 1). **Evaluation** is not yet connected to the shared records (item 5).
 
 ---
@@ -66,8 +73,7 @@ All three configurations answer the same questions with the same three local mod
 
 ### 1. Merge plan: one generation pipeline
 
-Details: README section 2. **README 2.3 lists all differences from the root code** (12, each with the
-reason). Only the ones below need a decision; the others follow from them (no date filter, whole sources
+Details: ORACLE_PIPELINE section 2. Of the differences from the root code, only the ones below need a decision; the others follow from them (no date filter, whole sources
 instead of 2,400-character windows, `retrieval_calls` 0 all follow from oracle evidence) or are
 bookkeeping (no generation cache, subset file order, model digest in `cohort_id`).
 
@@ -100,7 +106,7 @@ root TF-IDF retrieval on the 100-question subset** as an extension, to show how 
 accuracy and hallucination. The retrieved passages would go into the same record format
 (`evidence_mode: "tfidf"`, a separate `cohort_id`).
 
-**Config 3 port** (`run_multiagent.py`): `ROLES`, specialist prompts and aggregator from `systems.py`, using `data.group_by_type`, `data.fit_contexts`, `ANSWER_SCHEMA` and `records.py` (README 2.4). Run it on `subsets/baseline_subset.json` so it gets the same `cohort_id` as Configs 1 and 2.
+**Config 3 port** (`run_multiagent.py`): `ROLES`, specialist prompts and aggregator from `systems.py`, using `data.group_by_type`, `data.fit_contexts`, `ANSWER_SCHEMA` and `records.py`. Run it on `subsets/baseline_subset.json` so it gets the same `cohort_id` as Configs 1 and 2.
 
 **Decide:**
 
@@ -135,7 +141,7 @@ Llama is noisy at this size (it sometimes invents calculations); the v5 drop is 
 
 ### 3. Config 2: remaining choices
 
-Implemented (`run_guard_oracle.py`, README 5.1):
+Implemented (`run_guard_oracle.py`, ORACLE_PIPELINE 5.2):
 
 - **Attempt 1 = Config 1's answer**, reused unchanged (same prompt, model, seed, settings), so any difference between Config 1 and 2 comes from the guard. Its tokens and time are copied from Config 1.
 - **Normalization before detection** (`normalize.py`): numbers and dates written in one form on both sides (`5,018,000,000` / `$683 million` / `June 30, 2022` → `5018000000` / `683000000` / `2022-06-30`), only in the detector's copies.
@@ -190,7 +196,7 @@ For an unanswerable question, **refusing is the correct, grounded answer**, and 
 
 ### 5. Evaluation on the shared records
 
-The root `evaluation.py` functions can be reused (`score_answer`, `financial_number`, `period_consistency`, `paired_comparison`, `detectors.HHEMDetector`) with a small adapter (README 2.4):
+The root `evaluation.py` functions can be reused (`score_answer`, `financial_number`, `period_consistency`, `paired_comparison`, `detectors.HHEMDetector`) with a small adapter:
 
 - read `outputs/results/**.jsonl` (`records.read_records`); gold is in each record;
 - HHEM premise = the record's `evidence` (what the model saw), never the gold answer;

@@ -138,3 +138,15 @@ sbatch --export=$V3,MODE=dry-run cluster/guard.slurm
 sbatch --export=$V3,MODE=full,CLUSTER_CONFIG=$C cluster/guard.slurm
 sbatch --array=0 --export=$V3,MODE=grade,CLUSTER_CONFIG=$C cluster/guard.slurm
 ```
+
+## Abstention challenge (pilot, not adopted)
+
+`CHALLENGE=1` adds `--challenge-abstentions` to v3: an attempt-1 abstention gets one retry, accepted
+only if it passes every check. The pilot ran on the first 1,500 records per model and was not adopted
+([RESULTS.md](../RESULTS.md#abstention-challenge-pilot-not-adopted)):
+
+```bash
+V4=ALL,DETECT_SCOPE=answer,CALC_CHECK=1,FORMAT_CHECK=1,CHALLENGE=1,LIMIT=1500,OUT_DIR=outputs/external/v4-pilot,BASELINE_ROOT=$B
+sbatch --export=$V4,MODE=full,CLUSTER_CONFIG=$C cluster/guard.slurm
+sbatch --array=0 --export=$V4,MODE=grade,CLUSTER_CONFIG=$C cluster/guard.slurm
+```

@@ -69,7 +69,8 @@ still called `guard`: the `guard/` folders, `system: "guard"`, `run_guard.py`, `
 the full run (4,439 eligible questions per model) unless marked otherwise. Sections 1-4 describe C2
 as first run (v1); section 5 describes **C2 v2**, which checks only the answer field and clears
 numbers the answer accounts for; section 6 describes **C2 v3**, v2 plus a format check, the final
-version; section 7 gathers the findings across versions. The earlier oracle-evidence runs on the 100-question subset are in [README.md](README.md).
+version; section 7 gathers the findings across versions. How to run C2 is in the [README](README.md); the oracle pipeline used during development is in
+[docs/ORACLE_PIPELINE.md](docs/ORACLE_PIPELINE.md).
 
 ## 1. Setup
 
@@ -743,4 +744,4 @@ python analysis/calc_check_eval.py --export $B                                  
 # then the analysis scripts with --guard-root / --grading / --out-dir under that folder
 ```
 
-`$B` is the unpacked export, `$C` the cluster config ([cluster/README.md](../../cluster/README.md)).
+`$B` is the unpacked export, `$C` the cluster config ([cluster/README.md](cluster/README.md)).

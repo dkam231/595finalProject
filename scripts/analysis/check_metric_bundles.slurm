@@ -6,7 +6,7 @@
 #   sbatch --array=0-1 scripts/analysis/check_metric_bundles.slurm
 # Writes artifacts/analysis/metric_bundles-check/{off,on}/predicted/{retrieval.jsonl,summary.json}.
 #SBATCH --job-name=595-bundles-check
-#SBATCH --account=cse595f26_class
+#SBATCH --account=cse592f26_class  # CPU jobs go on the 592 account (user, 2026-12-08)
 #SBATCH --partition=standard
 #SBATCH --qos=class
 #SBATCH --nodes=1

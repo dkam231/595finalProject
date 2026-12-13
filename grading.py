@@ -151,12 +151,16 @@ def _stream_jsonl(path: Path) -> Iterable[dict]:
                 torn = number
 
 
+# Result folders under <run>/results: baseline = C1, guard = C2, multiagent = C3, retry = C4.
+SYSTEMS = ("baseline", "guard", "multiagent", "retry")
+
+
 def freeze(runs: Iterable[Path]) -> list[dict]:
     """Freeze the latest result per example, holding only frozen records: full results with evidence
     are several times larger than their files and do not fit in a login node's memory."""
     frozen = []
     for run in runs:
-        for system in ("baseline", "multiagent"):
+        for system in SYSTEMS:
             for path in sorted((Path(run) / "results" / system).glob("*/*.jsonl")):
                 # Resume may append a successful retry after an error: latest per example wins.
                 latest = {}

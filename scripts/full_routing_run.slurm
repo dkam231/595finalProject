@@ -18,7 +18,7 @@ set -euo pipefail
 : "${FULL_RUN_ROOT:?Provide the absolute path to the frozen run directory}"
 : "${SLURM_ARRAY_TASK_ID:?Select array task 0 (Qwen), 1 (Phi), or 2 (Llama)}"
 export FINANCIAL_PROJECT="$FULL_RUN_ROOT/source"
-export FINANCIAL_SYSTEM=all
+export FINANCIAL_SYSTEM="${FINANCIAL_SYSTEM:-all}"  # baseline for a C1-only pilot
 export BASELINE_PYTHON="${BASELINE_PYTHON:-$HOME/.conda/envs/finalProject/bin/python}"
 unset FINANCIAL_CONTEXT_SIZE FINANCIAL_MAX_NEW_TOKENS FINANCIAL_RETRIEVAL_MODE
 

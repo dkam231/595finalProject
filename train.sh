@@ -49,7 +49,8 @@ Llama tasks. Each task resumes automatically after a checkpoint requeue.
 
 Optional environment:
   FINANCIAL_PROJECT         Exact checkout, useful for sbatch from elsewhere
-  FINANCIAL_SYSTEM          baseline (default), multiagent, or all; must match on resume
+  FINANCIAL_SYSTEM          baseline (C1, default), guard (C2), multiagent (C3), retry (C4), all (the config's
+                            experiments.systems, else C1 and C3); must match on resume
   FINANCIAL_CONTEXT_SIZE    Default GGUF context size for a new run
   FINANCIAL_MAX_NEW_TOKENS  Default output budget for a new run (N or auto)
   FINANCIAL_RETRIEVAL_MODE  Default retrieval mode for a new run
@@ -102,7 +103,8 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 case "$model" in qwen|phi|llama|all) ;; *) die 'Invalid --model' ;; esac
-case "$system" in baseline|multiagent|all) ;; *) die 'Invalid FINANCIAL_SYSTEM; choose baseline, multiagent, or all' ;; esac
+case "$system" in baseline|guard|multiagent|retry|all) ;;
+    *) die 'Invalid FINANCIAL_SYSTEM; choose baseline, guard, multiagent, retry or all' ;; esac
 [[ "$limit" == all || "$limit" =~ ^[1-9][0-9]*$ ]] || die '--limit must be positive or all'
 [[ "$gpu_layers" == -1 || "$gpu_layers" =~ ^[1-9][0-9]*$ ]] || die '--gpu-layers must be -1 or positive'
 [[ -z "$seed_override" || "$seed_override" =~ ^[0-9]+$ ]] || die '--seed must be nonnegative'
@@ -495,7 +497,8 @@ for match in reversed(list(re.finditer(r"(?m)^\{", text))):
         break
 if receipt is None:
     raise SystemExit("No final generation receipt; inspect this attempt's generation log.")
-systems = {"baseline", "multiagent"} if system == "all" else {system}
+# "all" runs the systems main.py reports (experiments.systems, else C1 and C3).
+systems = set(receipt.get("systems") or ["baseline", "multiagent"]) if system == "all" else {system}
 entries = [r for r in receipt["runs"] if r["model"] == family and r["system"] in systems]
 counts = {}
 system_counts = {}

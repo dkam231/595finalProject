@@ -824,6 +824,44 @@ def test_mock_end_to_end(cfg, monkeypatch):
     assert list((Path(cfg["paths"]["artifacts"]) / "plots").glob("*.png"))
 
 
+
+def test_all_runs_the_config_systems_c1_to_c4(cfg, monkeypatch):
+    """experiments.systems turns system 'all' into a C1-C4 sweep (train.sh and utils only know 'all')."""
+    import main
+    import systems as systems_module
+    from evaluation import evaluate, report
+    raw = Path(cfg["paths"]["data"]) / "raw"
+    for name, kind in SOURCE_FILES.items():
+        rows = ([{"uuid": "q1", "question": "What is ACME's close on 2023-06-30?",
+                  "answers": [{"answer": "110", "explanation": "PRIVATE reference reasoning", "source": ["StockPrice-1"]}],
+                  "type": "StockPrice", "subtask": ["Extraction"]}] if kind == "qa" else
+                [{"company": "ACME", "date": "2023-06-30", "close": 110, "content": "ACME close stock price is 110"}])
+        write_json(raw / name, rows)
+    prepare_dataset(cfg)
+    (Path(cfg["paths"]["models"]) / "qwen.gguf").write_bytes(b"GGUF")
+    monkeypatch.setattr("models.LocalLLM", FakeLLM)
+    monkeypatch.setattr("models.hardware", lambda: {"cuda_available": False})
+
+    class PassingDetector:
+        def __init__(self, path, device="cpu"):
+            pass
+
+        def __call__(self, passages, question, answer, min_confidence):
+            return {"spans": [], "latency_s": 0.0, "checked_answer": answer}
+
+    monkeypatch.setattr(systems_module, "LettuceDetector", PassingDetector)
+    cfg["experiments"]["systems"] = ["baseline", "retry", "multiagent", "guard"]
+    cfg["experiments"]["guard"] = {"detector_path": "unused"}
+    args = SimpleNamespace(model="qwen", system="all", command="smoke", limit=1, no_cache=False, retry_errors=False)
+    receipts = main.run_experiments(cfg, args)
+    assert receipts["systems"] == ["baseline", "retry", "multiagent", "guard"]
+    assert [r["system"] for r in receipts["runs"]] == ["baseline", "retry", "multiagent", "guard"]
+    assert {r["system"] for r in evaluate(cfg, "qwen")} == {"baseline", "guard", "multiagent", "retry"}
+    assert {r["system"] for r in report(cfg, "qwen")} == {"baseline", "guard", "multiagent", "retry"}
+    cfg["experiments"]["systems"] = ["baseline", "C5"]
+    with pytest.raises(ValueError, match="Unknown systems"):
+        main.run_experiments(cfg, args)
+
 def test_multiagent_skips_specialists_without_routed_evidence(cfg):
     llm = FakeLLM()
     out = ResearchSystems(llm, cfg).run("multiagent", sample_example(), [sample_doc()])
@@ -1436,3 +1474,417 @@ def test_generation_cache_seed_replays_only_identical_calls(cfg, monkeypatch, tm
     assert len(calls) == 2 and not fresh["cache_hit"] and calls[1]["seed"] == 542
     with pytest.raises(ValueError, match="map model families"):
         main.seed_generation_cache({**later_cfg, "experiments": {"generation_cache_seeds": [str(seed_dir)]}}, "qwen")
+
+
+def test_predicted_sources_override_task_routing():
+    from evidence_routing import route_evidence
+
+    query = "What is ACME's P/B ratio as of 2022-06-30?"
+    by_task = route_evidence(query, {"task": "FinancialTable"}, {}, company_count=1, focused=True)
+    assert by_task.sources == ("financial",)
+    multi = route_evidence(query, {"task": "FinancialTable", "sources": ["technical", "financial"]}, {},
+                           company_count=1, focused=True)
+    assert multi.sources == ("technical", "financial")
+
+
+def test_source_retrieval_input_policies():
+    from data import source_retrieval_input
+
+    public = {"id": "q1", "question": "Q", "dataset_version": "v1"}
+    by_task = {**public, "task": "FinancialTable"}
+    multi = {"id": "q1", "dataset_version": "v1", "source_class": "multi", "confidence": 0.8}
+    single = {**multi, "source_class": "technical"}
+    search, record = source_retrieval_input(public, by_task, multi, 0.5, "replace")
+    assert search["sources"] == ["technical", "financial"] and "task" not in search and record["used"]
+    search, _ = source_retrieval_input(public, by_task, multi, 0.5, "union")
+    assert search["sources"] == ["technical", "financial"] and search["task"] == "FinancialTable"
+    search, _ = source_retrieval_input(public, by_task, single, 0.5, "replace")
+    assert search["task"] == "StockPrice" and "sources" not in search
+    search, _ = source_retrieval_input(public, by_task, single, 0.5, "union")
+    assert search is by_task
+    search, record = source_retrieval_input(public, by_task, {**multi, "confidence": 0.4}, 0.5, "replace")
+    assert search is by_task and record["used"] is False
+    assert "sources" not in public and "task" not in public  # the prompt input is never changed
+    with pytest.raises(ValueError, match="retrieval_source_policy"):
+        source_retrieval_input(public, by_task, multi, 0.5, "both")
+    with pytest.raises(ValueError, match="without the task label"):
+        source_retrieval_input(by_task, by_task, multi, 0.5, "replace")
+    with pytest.raises(ValueError, match="dataset version"):
+        source_retrieval_input(public, by_task, {**multi, "dataset_version": "v2"}, 0.5, "replace")
+
+
+def test_load_source_predictions_rejects_unknown_classes(tmp_path):
+    from data import load_source_predictions
+    path = tmp_path / "predictions.jsonl"
+    write_jsonl(path, [{"id": "q1", "dataset_version": "v1", "source_class": "multi", "confidence": 0.8}])
+    assert load_source_predictions(path)["q1"]["source_class"] == "multi"
+    write_jsonl(path, [{"id": "q1", "dataset_version": "v1", "source_class": "chart", "confidence": 0.8}])
+    with pytest.raises(ValueError, match="Malformed"):
+        load_source_predictions(path)
+
+
+def test_run_routes_retrieval_by_predicted_sources(cfg, monkeypatch):
+    import main
+    processed = Path(cfg["paths"]["data"]) / "processed"
+    example = {**sample_example(), "task": "StockPrice", "eligibility": "eligible"}
+    write_jsonl(processed / "examples.jsonl", [example])
+    write_jsonl(processed / "documents.jsonl", [sample_doc()])
+    (Path(cfg["paths"]["models"]) / "qwen.gguf").write_bytes(b"GGUF")
+    monkeypatch.setattr("models.LocalLLM", FakeLLM)
+    monkeypatch.setattr("models.hardware", lambda: {"cuda_available": False})
+    predictions = Path(cfg["paths"]["data"]) / "sources.jsonl"
+    write_jsonl(predictions, [{"id": "q1", "dataset_version": "v1", "source_class": "multi", "confidence": 0.9}])
+    cfg["experiments"].update(expose_task_label=False, retrieval_source_predictions=str(predictions))
+    args = SimpleNamespace(model="qwen", system="baseline", command="run", limit=None,
+                           no_cache=False, retry_errors=False)
+    main.run_experiments(cfg, args)
+    row, = read_jsonl(next((Path(cfg["paths"]["artifacts"]) / "results/baseline/qwen").glob("*.jsonl")))
+    assert row["retrieval_source"] == {"predicted": "multi", "confidence": 0.9, "min_confidence": 0.5,
+                                       "policy": "replace", "used": True}
+    assert "multi" not in row["final"]["prompt"] and "retrieval_task" not in row
+    cfg["experiments"]["retrieval_source_policy"] = "union"
+    with pytest.raises(ValueError, match="set retrieval_task_predictions"):
+        main.run_experiments(cfg, args)
+
+
+def test_calculator_evaluates_model_notation_and_rejects_code():
+    from calculator import evaluate, format_number
+
+    assert evaluate("$2,590,000,000 / 1,000,000,000") == pytest.approx(2.59)
+    assert evaluate("((135.82 - 133.41) / 133.41) * 100") == pytest.approx(1.806461)
+    assert evaluate("5% * 200") == pytest.approx(10)
+    assert evaluate("2.5 billion / 1e9") == pytest.approx(2.5)
+    assert evaluate("120.46 × (175631465 ÷ 13843000000)") == pytest.approx(1.528, rel=1e-3)
+    assert evaluate("avg(1, 2, 3)") == evaluate("avg([1, 2, 3])") == 2
+    assert evaluate("round(2/3, 2)") == pytest.approx(0.67)
+    assert format_number(67181454000.0) == "67181454000" and format_number(0.00476756) == "0.00476756"
+    for bad in ("__import__('os').system('ls')", "open('x')", "2 ** 100", "a + 1", "1 / 0", "[1, 2]", ""):
+        with pytest.raises((ValueError, SyntaxError, ZeroDivisionError)):
+            evaluate(bad)
+
+
+def test_requested_calculations_reads_json_and_malformed_requests():
+    from calculator import requested_calculations, run_calculations
+
+    items, found = requested_calculations(
+        '{"calculations": [{"label": "EPS", "expression": "2590000000 / 1000000000"}, "1 + 1"]}')
+    assert found == "json" and [i["expression"] for i in items] == ["2590000000 / 1000000000", "1 + 1"]
+    items, found = requested_calculations('{"calculations": [{"label": "P/E", "expression": "120 / 2.59"} oops')
+    assert found == "lenient" and items == [{"label": "P/E", "expression": "120 / 2.59"}]
+    assert requested_calculations('{"answer": "Yes", "explanation": "x"}') == ([], "none")
+    assert requested_calculations('{"calculations": []}') == ([], "none")
+    rows = run_calculations([{"label": "", "expression": "1/0"}, {"label": "x", "expression": "6*7"}])
+    assert "error" in rows[0] and rows[1]["result"] == "42"
+
+
+def test_baseline_calculator_computes_formulas_then_answers(cfg):
+    from systems import ResearchSystems
+
+    class Scripted:
+        def __init__(self, replies):
+            self.replies, self.prompts = list(replies), []
+        def generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            text = self.replies.pop(0)
+            return {"text": text, "parsed_answer": parse_answer(text), "status": "ok", "finish_reason": "stop"}
+
+    cfg["experiments"]["calculator"] = True
+    example = {k: v for k, v in sample_example().items() if k != "task"}
+    llm = Scripted(['{"calculations": [{"label": "EPS", "expression": "$2,590,000,000 / 1,000,000,000"}]}',
+                    '{"answer": "2.59", "explanation": "EPS from the calculator", "evidence_ids": []}'])
+    out = ResearchSystems(llm, cfg).baseline(example, [sample_doc()])
+    assert "CALCULATOR:" in llm.prompts[0] and "CALCULATOR" not in llm.prompts[0].split("CALCULATOR:")[0]
+    assert "1. EPS: $2,590,000,000 / 1,000,000,000 = 2.59" in llm.prompts[1]
+    assert "CALCULATOR:" not in llm.prompts[1]
+    assert out["final"]["parsed_answer"]["answer"] == "2.59" and len(out["generations"]) == 2
+    assert out["calculator"]["requested"] and out["calculator"]["calculations"][0]["result"] == "2.59"
+    direct = Scripted(['{"answer": "110", "explanation": "Reported close", "evidence_ids": []}'])
+    out = ResearchSystems(direct, cfg).baseline(example, [sample_doc()])
+    assert len(direct.prompts) == 1 and out["calculator"] == {"requested": False, "found": "none", "calculations": []}
+    cfg["experiments"]["calculator"] = False
+    plain = Scripted(['{"answer": "110", "explanation": "Reported close", "evidence_ids": []}'])
+    out = ResearchSystems(plain, cfg).baseline(example, [sample_doc()])
+    assert "CALCULATOR" not in plain.prompts[0] and "calculator" not in out
+
+
+def test_specialist_direct_answers_replaces_the_hedging_instruction(cfg):
+    from systems import ResearchSystems
+
+    example = {k: v for k, v in sample_example().items() if k != "task"}
+    for flag, present, absent in ((False, "identify what evidence would resolve", "same rules as answering it"),
+                                  (True, "same rules as answering it directly", "identify what evidence")):
+        cfg["experiments"]["specialist_direct_answers"] = flag
+        llm = FakeLLM()
+        ResearchSystems(llm, cfg).multiagent(example, [sample_doc()])
+        specialist, aggregator = llm.calls
+        assert present in specialist and absent not in specialist
+        assert present not in aggregator
+    assert "only the technical part" in specialist
+
+
+def test_calculator_compares_reuses_labels_and_takes_single_values():
+    from calculator import evaluate, run_calculations
+
+    assert evaluate("6481400000 > 5937580000") == 1 and evaluate("1 < 2 < 1") == 0
+    assert evaluate("sum([1 if 173800000 > 300000000 else 0, 1 if 342000000 > 300000000 else 0])") == 1
+    assert evaluate("min(82.07)") == pytest.approx(82.07) and evaluate("max(1, 3, 2)") == 3
+    rows = run_calculations([{"label": "Copart P/S", "expression": "300 * 2 / 100"},
+                             {"label": "Lululemon P/S", "expression": "150 / 50"},
+                             {"label": "gap", "expression": "Copart P/S - Lululemon P/S"},
+                             {"label": "", "expression": "Copart P/S > Lululemon P/S"}])
+    assert [r["result"] for r in rows] == ["6", "3", "3", "true"]
+    assert rows[2]["normalized"] == "(6) - (3)"
+
+
+@pytest.mark.parametrize("answer, explanation, repaired", [
+    ("25", "Gross margin = 5000 / 2000 = 25", "2.5"),                                  # slip in a ratio
+    ("Revenue increased by 25%", "(120 - 100) / 100 * 100 = 25%", "Revenue increased by 20%"),
+    ("25%", "(120-100)/100 = 25%", "20%"),                                              # ratio written as a percent
+    ("Decreased by 15%", "(90 - 100) / 100 * 100 = -15%", "Decreased by 10%"),         # unsigned in the answer
+    ("$1,250,000", "500,000 + 700,000 = 1,250,000", "$1,200,000"),                      # keeps commas and $
+    ("140%", "ratio = 6 / 4 = 1.4, so 1.4 * 100 = 140%", "150%"),                      # error carried forward
+    ("7.10", "3,548,000,000 / 500,000,000 = 7.096", None),                              # correct, rounded
+    ("125%", "ratio = 5 / 4 = 1.2, so 1.2 * 100 = 125%", None),                         # rounded intermediate
+    ("Increased by 5%", "(90 - 100) / 100 * 100 = 5%", None),                           # would flip the direction
+    ("Microsoft", "Microsoft P/E = 250 / 10 = 30; Apple = 150 / 10 = 15", None),        # not a number
+    ("10", "5 + 5 = 10 and 4 * 3 = 10", None),                                          # also a correct result
+    ("1 year", "2022 - 2021 = 2", None),                                                # years are not values
+    ("up $36,410,000", "$70,026,000,000 - $66,385,000,000 = $36,410,000", "up $3,641,000,000"),  # no unit: no rescaling
+    ("0.0833", "(5848 / 12743) + (6248 / 15009) = 0.0833 + 0.0417 = 0.125", None),     # right side is an expression
+    ("3.64 billion", "70,026,000,000 - 66,385,000,000 = 3.94", None),                   # answer unit differs from step
+])
+def test_repair_answer_fixes_only_numbers_that_come_from_a_wrong_step(answer, explanation, repaired):
+    from calculator import repair_answer
+
+    assert (repair_answer(answer, explanation) or {}).get("answer") == repaired
+
+
+def test_repair_answer_reports_no_steps_and_rewrites_only_the_answer_field():
+    from calculator import repair_answer, repair_answer_text
+
+    reported_total = "Total = 1000000000 + 2000000000 + 25000000000 = 33067000000"
+    assert repair_answer("33067000000", reported_total, "totalCurrentLiabilities: 33,067,000,000")["answer"] is None
+    assert repair_answer("33067000000", reported_total, "no such figure")["answer"] == "28000000000"
+
+    assert repair_answer("Yes", "Two positive articles") is None
+    text = '<think>25</think>{"answer": "Margin is 25", "explanation": "5000 / 2000 = 25", "evidence_ids": []}'
+    fixed = repair_answer_text(text, "Margin is 25", [("25", "2.5")])
+    assert fixed == '<think>25</think>{"answer": "Margin is 2.5", "explanation": "5000 / 2000 = 25", "evidence_ids": []}'
+    assert repair_answer_text('{"answer": 125, "explanation": "x"}', "125", [("125", "120")]) == \
+        '{"answer": 120, "explanation": "x"}'
+    assert repair_answer_text('{"answer": "other"}', "Margin is 25", [("25", "2.5")]) is None
+
+
+def test_arithmetic_repair_copies_the_final_and_follows_the_model_family(cfg):
+    from grading import extract_final_assertion
+    from systems import ResearchSystems
+
+    reply = '{"answer": "25", "explanation": "Margin = 5000 / 2000 = 25", "evidence_ids": []}'
+
+    class Scripted:
+        checkpoint = {"family": "phi"}
+        def __init__(self):
+            self.prompts = []
+        def generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            return {"text": reply, "parsed_answer": parse_answer(reply), "status": "ok", "finish_reason": "stop"}
+
+    example = {k: v for k, v in sample_example().items() if k != "task"}
+    cfg["experiments"]["arithmetic_repair"] = ["phi", "llama"]
+    llm = Scripted()
+    out = ResearchSystems(llm, cfg).baseline(example, [sample_doc()])
+    assert out["final"]["parsed_answer"]["answer"] == "2.5"
+    assert extract_final_assertion(out["final"]["text"])[0] == "2.5"           # what grading reads
+    assert out["generations"][0]["text"] == reply                                # the model's own call is unchanged
+    assert out["arithmetic_repair"]["repaired"] and out["arithmetic_repair"]["original_answer"] == "25"
+    assert "CALCULATOR" not in llm.prompts[0]                                    # the prompt is unchanged
+    llm.checkpoint = {"family": "qwen"}
+    out = ResearchSystems(llm, cfg).baseline(example, [sample_doc()])
+    assert out["final"]["parsed_answer"]["answer"] == "25" and "arithmetic_repair" not in out
+    cfg["experiments"]["arithmetic_repair"] = True
+    out = ResearchSystems(llm, cfg).multiagent(example, [sample_doc()])
+    assert out["final"]["parsed_answer"]["answer"] == "2.5" and out["arithmetic_repair"]["repaired"]
+
+
+def test_refusal_retry_c4_only_for_gapless_c1_refusals(cfg):
+    from systems import ResearchSystems
+
+    class Scripted:
+        checkpoint = {"family": "llama"}
+        def __init__(self, replies):
+            self.replies, self.prompts = list(replies), []
+        def generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            text = self.replies.pop(0)
+            return {"text": text, "parsed_answer": parse_answer(text), "status": "ok", "finish_reason": "stop"}
+
+    example = {k: v for k, v in sample_example().items() if k != "task"}
+    refuse = '{"answer": "Insufficient evidence", "explanation": "No P/B ratio is given", "evidence_ids": []}'
+    unquoted = '{\n  "answer": insufficient evidence,\n  "explanation": none given\n}'
+    answer = '{"answer": "2.5", "explanation": "5000 / 2000 = 2.5", "evidence_ids": []}'
+    gap = {"source": "financial", "company": "Other", "metric": "dividendpayout", "status": "missing"}
+    cfg["experiments"]["refusal_retry"] = ["phi", "llama"]
+    for first in (refuse, unquoted):                                   # the graders' refusal test, broken JSON included
+        llm = Scripted([first, answer])
+        out = ResearchSystems(llm, cfg).baseline(example, [sample_doc()])
+        assert len(llm.prompts) == 2 and llm.prompts[1].startswith(llm.prompts[0])
+        assert "YOUR PREVIOUS ANSWER\n" + first in llm.prompts[1] and "SECOND LOOK" in llm.prompts[1]
+        assert out["final"]["text"] == answer and len(out["generations"]) == 2
+        assert out["refusal_retry"]["retried"] and out["refusal_retry"]["original_answer"].lower() == "insufficient evidence"
+    gapped = Scripted([refuse])                                        # a reported gap: recorded, not retried
+    out = ResearchSystems(gapped, cfg).baseline(example, [sample_doc()], (gap,))
+    assert len(gapped.prompts) == 1 and out["refusal_retry"] == {"retried": False, "gaps": 1,
+                                                                 "original_answer": "Insufficient evidence"}
+    answered = Scripted([answer])                                      # not a refusal: no record, no call
+    out = ResearchSystems(answered, cfg).baseline(example, [sample_doc()])
+    assert len(answered.prompts) == 1 and "refusal_retry" not in out
+    c3 = Scripted([refuse, refuse])                                    # C3 never retries: specialist + aggregator only
+    out = ResearchSystems(c3, cfg).multiagent(example, [sample_doc()])
+    assert len(c3.prompts) == 2 and "SECOND LOOK" not in c3.prompts[1] and "refusal_retry" not in out
+    other = Scripted([refuse])
+    other.checkpoint = {"family": "qwen"}                              # family not listed
+    out = ResearchSystems(other, cfg).baseline(example, [sample_doc()])
+    assert len(other.prompts) == 1 and "refusal_retry" not in out
+    cfg["experiments"]["refusal_retry"] = False
+    off = Scripted([refuse])
+    out = ResearchSystems(off, cfg).baseline(example, [sample_doc()])
+    assert len(off.prompts) == 1 and "refusal_retry" not in out and "SECOND LOOK" not in off.prompts[0]
+
+
+def test_specialist_direct_answers_takes_a_list_of_families(cfg):
+    from systems import ResearchSystems
+
+    example = {k: v for k, v in sample_example().items() if k != "task"}
+    cfg["experiments"]["specialist_direct_answers"] = ["qwen", "phi"]
+    for family, direct in (("phi", True), ("llama", False)):
+        llm = FakeLLM()
+        llm.checkpoint = {"family": family}
+        ResearchSystems(llm, cfg).multiagent(example, [sample_doc()])
+        assert ("same rules as answering it directly" in llm.calls[0]) is direct
+    cfg["experiments"]["specialist_direct_answers"] = False
+
+
+def test_arithmetic_check_asks_again_only_when_a_written_step_is_wrong(cfg):
+    from systems import ResearchSystems
+
+    class Scripted:
+        checkpoint = {"family": "llama"}
+        def __init__(self, replies):
+            self.replies, self.prompts = list(replies), []
+        def generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            text = self.replies.pop(0)
+            return {"text": text, "parsed_answer": parse_answer(text), "status": "ok", "finish_reason": "stop"}
+
+    example = {k: v for k, v in sample_example().items() if k != "task"}
+    cfg["experiments"]["arithmetic_check"] = ["phi", "llama"]
+    wrong = '{"answer": "Lower margin: A", "explanation": "A = 5000 / 2000 = 25; B = 300 / 100 = 3", "evidence_ids": []}'
+    fixed = '{"answer": "Lower margin: A", "explanation": "A = 2.5; B = 3", "evidence_ids": []}'
+    llm = Scripted([wrong, fixed])
+    out = ResearchSystems(llm, cfg).baseline(example, [sample_doc()])
+    assert len(llm.prompts) == 2 and llm.prompts[1].startswith(llm.prompts[0])
+    assert "YOUR PREVIOUS ANSWER\n" + wrong in llm.prompts[1]
+    assert "1. 5000 / 2000 = 25 is wrong; the correct result is 2.5\n" in llm.prompts[1]
+    assert "300 / 100" not in llm.prompts[1].split("CALCULATOR CHECK")[1]               # correct steps are not listed
+    assert out["final"]["text"] == fixed and len(out["generations"]) == 2 and out["status"] == "ok"
+    assert out["arithmetic_check"]["rechecked"] and out["arithmetic_check"]["original_answer"] == "Lower margin: A"
+    right = Scripted(['{"answer": "2.5", "explanation": "5000 / 2000 = 2.5", "evidence_ids": []}'])
+    out = ResearchSystems(right, cfg).baseline(example, [sample_doc()])
+    assert len(right.prompts) == 1 and out["arithmetic_check"] == {"steps": 1, "wrong": [], "rechecked": False}
+    other = Scripted([wrong])
+    other.checkpoint = {"family": "qwen"}
+    out = ResearchSystems(other, cfg).baseline(example, [sample_doc()])
+    assert len(other.prompts) == 1 and "arithmetic_check" not in out
+    cfg["experiments"]["arithmetic_check"] = False
+
+
+def price_row(doc_id, company, day, name, value, unit="USD", interval="Date"):
+    row = {"indicator_name": name, "indicator_value": value, "interval": interval, "record_date": day, "unit": unit}
+    return sample_doc(doc_id, timestamp=day, role="technical" if interval == "Date" else "financial", company=company,
+                      text=json.dumps(row), structured=row)
+
+
+def test_evidence_table_restates_rows_by_company_and_date():
+    from systems import evidence_table
+
+    example = {"question": "Did Beta rise more than ACME?", "company": "Beta", "companies": ["Beta", "ACME"]}
+    docs = [price_row("a2", "ACME", "2023-06-30", "closePrice", 110.5),
+            price_row("a1", "ACME", "2023-06-29", "closePrice", 100),
+            price_row("b2", "Beta", "2023-06-30", "closePrice", 20),
+            price_row("b3", "Beta", "2023-06-30", "openPrice", 19),
+            price_row("b3-dup", "Beta", "2023-06-30", "openPrice", 19),               # same value twice: one entry
+            price_row("f1", "ACME", "2023-03-31", "totalRevenue", "2070000000", interval="Quarter"),
+            sample_doc("n1", role="sentiment", company="ACME", symbols=["ACM"],
+                       text="Markets were mixed. * Other Corp: target cut. * ACME Inc ACM.O: Barclays raises target"),
+            sample_doc("n2", role="sentiment", company="ACME", text="No mention here.")]
+    assert evidence_table(example, docs).splitlines() == [
+        "Beta | 2023-06-30 (day) | openPrice 19 USD; closePrice 20 USD",             # the question's company first
+        "ACME | 2023-03-31 (quarter) | totalRevenue 2070000000 USD (= 2.07 billion)",
+        "ACME | 2023-06-29 (day) | closePrice 100 USD",
+        "ACME | 2023-06-30 (day) | closePrice 110.5 USD",
+        "News | 2023-06-30 | …ACME Inc ACM.O: Barclays raises target",               # the sentence naming the company
+        "News | 2023-06-30 | No mention here.",
+    ]
+    assert evidence_table(example, []) == "(no evidence rows)"
+
+
+def test_refusal_retry_table_drops_the_previous_answer(cfg):
+    from systems import REFUSAL_RETRY_TABLE, ResearchSystems
+
+    class Scripted:
+        checkpoint = {"family": "phi"}
+        def __init__(self, replies):
+            self.replies, self.prompts = list(replies), []
+        def generate(self, prompt, **kwargs):
+            self.prompts.append(prompt)
+            text = self.replies.pop(0)
+            return {"text": text, "parsed_answer": parse_answer(text), "status": "ok", "finish_reason": "stop"}
+
+    example = {k: v for k, v in sample_example().items() if k != "task"}
+    docs = [price_row("c1", "ACME", "2023-06-30", "closePrice", 110)]
+    refuse = '{"answer": "Insufficient evidence", "explanation": "No close is given", "evidence_ids": []}'
+    answer = '{"answer": "110", "explanation": "closePrice", "evidence_ids": ["c1"]}'
+    cfg["experiments"]["refusal_retry"] = True
+    cfg["experiments"]["refusal_retry_table"] = ["phi", "llama"]
+    llm = Scripted([refuse, answer])
+    out = ResearchSystems(llm, cfg).baseline(example, docs)
+    assert len(llm.prompts) == 2 and llm.prompts[1] == llm.prompts[0] + REFUSAL_RETRY_TABLE.format(
+        table="ACME | 2023-06-30 (day) | closePrice 110 USD", question=example["question"])
+    assert "YOUR PREVIOUS ANSWER" not in llm.prompts[1] and "No close is given" not in llm.prompts[1]
+    assert out["final"]["text"] == answer and out["refusal_retry"] == {
+        "retried": True, "gaps": 0, "original_answer": "Insufficient evidence", "style": "table"}
+    other = Scripted([refuse, answer])                                 # a family not listed keeps the first retry
+    other.checkpoint = {"family": "qwen"}
+    out = ResearchSystems(other, cfg).baseline(example, docs)
+    assert "YOUR PREVIOUS ANSWER\n" + refuse in other.prompts[1] and "EVIDENCE TABLE" not in other.prompts[1]
+    assert "style" not in out["refusal_retry"]
+    cfg["experiments"]["refusal_retry"] = cfg["experiments"]["refusal_retry_table"] = False
+
+
+def test_aggregator_evidence_table_changes_only_the_aggregator_prompt(cfg):
+    from systems import AGGREGATOR_EVIDENCE_TABLE, DIRECT_AGGREGATOR_INSTRUCTION, evidence_table
+
+    example = sample_example()
+    docs = [price_row("t1", "ACME", "2023-06-30", "closePrice", 110), sample_doc("s1", role="sentiment"),
+            price_row("f1", "ACME", "2023-03-31", "totalRevenue", 5, interval="Quarter")]
+    cfg["experiments"]["aggregator_answers_directly"] = True
+    off = FakeLLM()
+    ResearchSystems(off, cfg).run("multiagent", example, docs)
+    ResearchSystems(off, cfg).run("baseline", example, docs)
+    assert off.calls[3].endswith("]" + DIRECT_AGGREGATOR_INSTRUCTION)       # flag off: the prompt earlier runs cached
+    cfg["experiments"]["aggregator_evidence_table"] = ["llama"]
+    on = FakeLLM()
+    on.checkpoint = {"family": "llama"}
+    ResearchSystems(on, cfg).run("multiagent", example, docs)
+    ResearchSystems(on, cfg).run("baseline", example, docs)
+    # Specialists and C1 replay from the cache; the table goes between the specialist reports and the instruction.
+    assert on.calls[:3] == off.calls[:3] and on.calls[4] == off.calls[4]
+    head = off.calls[3][:-len(DIRECT_AGGREGATOR_INSTRUCTION)]
+    assert on.calls[3] == (head + AGGREGATOR_EVIDENCE_TABLE.format(table=evidence_table(example, docs)) +
+                           DIRECT_AGGREGATOR_INSTRUCTION)
+    assert "ACME | 2023-06-30 (day) | closePrice 110 USD" in on.calls[3]
+    qwen = FakeLLM()
+    qwen.checkpoint = {"family": "qwen"}
+    ResearchSystems(qwen, cfg).run("multiagent", example, docs)
+    assert qwen.calls[3] == off.calls[3]
+    cfg["experiments"]["aggregator_evidence_table"] = cfg["experiments"]["aggregator_answers_directly"] = False

@@ -361,6 +361,9 @@ def route_evidence(query: str, example: dict, patterns: dict[str, dict[str, re.P
     news = bool(re.search(r"\b(?:news|articles?|sentiment|press release)\b", query, re.I))
     if source_type:
         sources = (source_type,)
+    elif example.get("sources"):
+        # Predicted by the source classifier (data.source_retrieval_input); multi searches prices and financials.
+        sources = tuple(example["sources"])
     elif focused and task == "stockprice" and financial:
         sources = ("technical", "financial") if technical else ("financial",)
     elif task in _TASK_SOURCES:

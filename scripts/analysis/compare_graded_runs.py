@@ -35,8 +35,9 @@ CONSENSUS = "ab23a1e6379e2713"   # Rules, then Qwen judge and xVerify must agree
 XVERIFY = "20a8329849541bad"     # xVerify on every answer; the rule verdicts are kept beside it.
 EVIDENCE_CHECK = PROJECT / "artifacts/analysis/metric_bundles-check/comparison.csv"
 MODELS = ("qwen", "phi", "llama")
-SYSTEMS = ("baseline", "multiagent")
-LABELS = {"baseline": "C1", "multiagent": "C3", "qwen": "Qwen", "phi": "Phi", "llama": "Llama"}
+SYSTEMS = ("baseline", "guard", "multiagent", "retry")
+LABELS = {"baseline": "C1", "guard": "C2", "multiagent": "C3", "retry": "C4",
+          "qwen": "Qwen", "phi": "Phi", "llama": "Llama"}
 TASKS = ("FinancialTable", "StockPrice", "NewsSentiment", "NewsEvent", "MultiPriceTable")
 GRADERS = (("qwen_ok", "Qwen judge"), ("xverify_ok", "xVerify"), ("cons_low", "Consensus low"),
            ("cons_high", "Consensus high"))
@@ -149,11 +150,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--control", default="calcrules-full-SjCv7juX")
     parser.add_argument("--treatment", default="bundles-full-g19sLgKl")
+    parser.add_argument("--map-a", nargs="*", default=[], metavar="FROM=TO",
+                        help="rename the control's systems before pairing, e.g. baseline=retry: C4 runs before the "
+                             "C1-C4 sweep stored C4 as baseline; unmapped systems of a mapped run are dropped")
+    parser.add_argument("--map-b", nargs="*", default=[], metavar="FROM=TO", help="the same for the treatment")
     args = parser.parse_args()
     pd.set_option("display.width", 250)
     pd.set_option("display.max_columns", 40)
 
     a, b = load(args.control), load(args.treatment)
+    for frame, mapping in ((a, args.map_a), (b, args.map_b)):
+        if mapping:
+            names = dict(item.split("=", 1) for item in mapping)
+            frame.drop(frame.index[~frame.system.isin(names)], inplace=True)
+            frame["system"] = frame.system.map(names)
     keys = ["model", "system", "id"]
     pairs = a.merge(b.drop(columns=["task"]), on=keys, suffixes=("_a", "_b"))
     pairs["model"] = pd.Categorical(pairs.model, MODELS, ordered=True)

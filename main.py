@@ -26,7 +26,8 @@ def parser() -> argparse.ArgumentParser:
             sub.add_argument("--model", choices=["qwen", "llama", "phi", "all"],
                              default="qwen" if command in {"run", "smoke"} else "all")
         if command in {"run", "smoke"}:
-            sub.add_argument("--system", choices=["baseline", "multiagent", "all"], default="all")
+            sub.add_argument("--system", choices=["baseline", "guard", "multiagent", "retry", "all"],
+                             default="all", help="all = experiments.systems if set (e.g. C1 to C4), else baseline and multiagent")
             sub.add_argument("--limit", type=int, help="Fixed seeded subset, including explicit exclusions")
             sub.add_argument("--no-cache", action="store_true", help="Bypass generation caches and result resumption")
             sub.add_argument("--retry-errors", action="store_true", help="Retry failed/unavailable rows on resume")
@@ -40,7 +41,8 @@ def parser() -> argparse.ArgumentParser:
 def seed_generation_cache(cfg: dict, family: str) -> int:
     """Link an earlier run's cached generations for this model family into this run's cache.
 
-    experiments.generation_cache_seeds maps a family to an earlier run's cache/generations folder.
+    experiments.generation_cache_seeds maps a family to an earlier run's cache/generations folder, or to a list of
+    them (linked in order; an entry already linked from an earlier folder is kept).
     The cache key covers the checkpoint, server build, generation code (models.py and utils.py),
     settings, prompt and question id, so a linked entry is replayed only for a call identical to one
     the earlier run made; anything else misses and is generated. Entries already present are kept.
@@ -52,29 +54,32 @@ def seed_generation_cache(cfg: dict, family: str) -> int:
         raise ValueError("experiments.generation_cache_seeds must map model families to cache folders")
     if not seeds.get(family):
         return 0
-    source = Path(seeds[family])
-    if not source.is_dir():
-        raise FileNotFoundError(f"Generation cache seed for {family} not found: {source}")
+    sources = [Path(p) for p in ([seeds[family]] if isinstance(seeds[family], (str, Path)) else seeds[family])]
+    for source in sources:
+        if not source.is_dir():
+            raise FileNotFoundError(f"Generation cache seed for {family} not found: {source}")
     target = Path(cfg["paths"]["artifacts"]) / "cache/generations"
     target.mkdir(parents=True, exist_ok=True)
     added = 0
-    with os.scandir(source) as entries:
-        for entry in entries:
-            if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
-                continue
-            destination = target / entry.name
-            if destination.exists():
-                continue
-            try:
-                os.link(entry.path, destination)
-            except OSError:
-                shutil.copy2(entry.path, destination)
-            added += 1
+    for source in sources:
+        with os.scandir(source) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                    continue
+                destination = target / entry.name
+                if destination.exists():
+                    continue
+                try:
+                    os.link(entry.path, destination)
+                except OSError:
+                    shutil.copy2(entry.path, destination)
+                added += 1
     return added
 
 
 def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
-    from data import inference_input, load_task_predictions, retrieval_input
+    from data import (inference_input, load_source_predictions, load_task_predictions, retrieval_input,
+                      source_retrieval_input)
     from models import LocalLLM, resolve_checkpoint
     from retrieval import Retriever
     from systems import ResearchSystems
@@ -102,10 +107,28 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
         missing = [e["id"] for e in examples if e.get("eligibility") == "eligible" and e["id"] not in task_predictions]
         if missing:
             raise ValueError(f"{len(missing)} eligible questions have no task prediction, e.g. {missing[:3]}")
+    source_predictions = None
+    min_source_confidence = float(experiments.get("retrieval_source_min_confidence", 0.5))
+    source_policy = experiments.get("retrieval_source_policy", "replace")
+    if experiments.get("retrieval_source_predictions"):
+        if expose_task:
+            raise ValueError("retrieval_source_predictions requires experiments.expose_task_label: false")
+        if source_policy == "union" and task_predictions is None:
+            raise ValueError("retrieval_source_policy: union adds to task-classifier routing; set retrieval_task_predictions")
+        source_predictions = load_source_predictions(experiments["retrieval_source_predictions"])
+        missing = [e["id"] for e in examples if e.get("eligibility") == "eligible" and e["id"] not in source_predictions]
+        if missing:
+            raise ValueError(f"{len(missing)} eligible questions have no source prediction, e.g. {missing[:3]}")
     retriever = Retriever(cfg)
     index = retriever.build()
     families = cfg["models"]["enabled"] if args.model == "all" else [args.model]
-    systems = ["baseline", "multiagent"] if args.system == "all" else [args.system]
+    from systems import SYSTEMS
+    # "all" runs experiments.systems when the config lists them (a C1-C4 sweep), else C1 and C3.
+    # train.sh and utils.begin_run_attempt only know "all", so the list lives in the config.
+    systems = (list(cfg.get("experiments", {}).get("systems") or ["baseline", "multiagent"])
+               if args.system == "all" else [args.system])
+    if unknown := [s for s in systems if s not in SYSTEMS]:
+        raise ValueError(f"Unknown systems in experiments.systems: {unknown}")
     receipts = []
     for family in families:
         try:
@@ -136,6 +159,8 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
         spec["systems"] = sorted(set(systems).union(previous_systems))
         write_json(manifest_path, spec)
         runner = ResearchSystems(llm, cfg)
+        if "guard" in systems:
+            runner.guard_detector(load=True)  # Fail now, not after the other systems, if C2's detector cannot start.
         saved = 0
         try:
             for system in systems:
@@ -161,6 +186,11 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
                             if task_predictions is not None:
                                 search_input, task_route = retrieval_input(
                                     public, task_predictions[ex["id"]], min_task_confidence)
+                            source_route = None
+                            if source_predictions is not None:
+                                search_input, source_route = source_retrieval_input(
+                                    public, search_input, source_predictions[ex["id"]], min_source_confidence,
+                                    source_policy)
                             documents = retriever.search(public["question"], search_input, trace=retrieval_trace)
                             if cutoff := retrieval_trace.get("extended_cutoff"):
                                 public["cutoff"] = cutoff
@@ -175,6 +205,8 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
                             output["context_status"] = "available" if documents else "empty"
                             if task_route is not None:
                                 output["retrieval_task"] = task_route
+                            if source_route is not None:
+                                output["retrieval_source"] = source_route
                             output.update(common)
                         except RunDeadlineReached:
                             raise
@@ -195,7 +227,8 @@ def run_experiments(cfg: dict, args: argparse.Namespace) -> dict:
             raise
         finally:
             llm.close()
-    return {"runs": receipts, "note": "Generation only; run evaluate separately after releasing model memory."}
+    return {"runs": receipts, "systems": systems,
+            "note": "Generation only; run evaluate separately after releasing model memory."}
 
 
 def main(argv: list[str] | None = None) -> int:

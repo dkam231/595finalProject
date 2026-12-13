@@ -441,6 +441,10 @@ class Retriever:
         if focused and (not 1 <= top_k <= candidate_k or max_chars < 1):
             raise ValueError("BM25 requires 1 <= top_k <= candidate_k and a positive max_evidence_chars")
         public = {name: example.get(name) for name in ("company", "companies", "task", "period", "cutoff")}
+        if example.get("sources"):
+            # A predicted source set (experiments.retrieval_source_predictions). Only present when set, so
+            # earlier retrieval cache keys are unchanged.
+            public["sources"] = list(example["sources"])
         version = BM25_ROUTING_VERSION if focused else ROUTING_VERSION
         options = {key: settings.get(key, True) for key in ROUTING_FLAGS} if focused else {}
         if focused and settings.get("metric_bundles", False):

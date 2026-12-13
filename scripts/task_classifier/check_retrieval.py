@@ -1,4 +1,5 @@
-"""Measure retrieval with no question type, the classifier's predicted type, or the benchmark label (CPU only).
+"""Measure retrieval with no question type, the classifier's predicted type, the benchmark label, or a predicted
+source class (CPU only).
 
 For every eligible question, runs the production retriever and checks whether every passage the benchmark
 cites (evidence_refs) was packed into the evidence. No model is loaded. Caches go under OUT, never into a run.
@@ -6,6 +7,9 @@ cites (evidence_refs) was packed into the evidence. No model is loaded. Caches g
 Usage (from the project root):
     python scripts/task_classifier/check_retrieval.py --config RUN/source/config.yaml \
         --predictions artifacts/task_classifier/<id>/predictions.jsonl --mode none|predicted|label --out DIR
+Mode sources routes by --source-predictions (train_source_classifier.py) under --source-policy: replace (the
+source class alone) or union (the task prediction, plus both sources when the source class is multi); it
+writes to DIR/sources-<policy>.
 Optionally --reference RESULTS.jsonl: a C1 results file from a run made with the same routing; the packed
 evidence must match it question for question, which shows this check reproduces that run's retrieval.
 """
@@ -18,7 +22,8 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from data import inference_input, load_task_predictions, retrieval_input  # noqa: E402
+from data import (SOURCE_POLICIES, inference_input, load_source_predictions, load_task_predictions,  # noqa: E402
+                  retrieval_input, source_retrieval_input)
 from retrieval import Retriever  # noqa: E402
 from utils import load_config, read_jsonl  # noqa: E402
 
@@ -29,7 +34,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--predictions", type=Path, required=True)
-    parser.add_argument("--mode", choices=("none", "predicted", "label"), required=True)
+    parser.add_argument("--mode", choices=("none", "predicted", "label", "sources"), required=True)
+    parser.add_argument("--source-predictions", type=Path, help="Source classifier predictions.jsonl (mode sources)")
+    parser.add_argument("--source-policy", choices=SOURCE_POLICIES, default="replace")
+    parser.add_argument("--source-min-confidence", type=float, default=0.5)
     parser.add_argument("--min-confidence", type=float, default=0.5)
     parser.add_argument("--metric-bundles", action="store_true", help="Enable optional financial metric bundles")
     parser.add_argument("--reference", type=Path, help="C1 results JSONL made with the same routing")
@@ -39,12 +47,15 @@ def main():
     cfg = copy.deepcopy(load_config(args.config))
     if args.metric_bundles:
         cfg["retrieval"]["metric_bundles"] = True
-    out = args.out / args.mode
+    if args.mode == "sources" and not args.source_predictions:
+        parser.error("--mode sources needs --source-predictions")
+    out = args.out / (f"sources-{args.source_policy}" if args.mode == "sources" else args.mode)
     out.mkdir(parents=True, exist_ok=True)
     cfg["paths"]["artifacts"] = str(out / "artifacts")
     examples = [e for e in read_jsonl(Path(cfg["paths"]["data"]) / "processed/examples.jsonl")
                 if e.get("eligibility") == "eligible"]
     predictions = load_task_predictions(args.predictions)
+    source_predictions = load_source_predictions(args.source_predictions) if args.mode == "sources" else None
     started = time.time()
     retriever = Retriever(cfg)
     retriever.build()
@@ -57,8 +68,14 @@ def main():
     rows, mismatches = [], 0
     for i, ex in enumerate(examples):
         public = inference_input(ex, expose_task=False)
-        route = None
-        if args.mode == "predicted":
+        route = source_route = None
+        if args.mode == "sources":
+            search = public
+            if args.source_policy == "union":
+                search, route = retrieval_input(public, predictions[ex["id"]], args.min_confidence)
+            search, source_route = source_retrieval_input(public, search, source_predictions[ex["id"]],
+                                                          args.source_min_confidence, args.source_policy)
+        elif args.mode == "predicted":
             search, route = retrieval_input(public, predictions[ex["id"]], args.min_confidence)
         elif args.mode == "label":
             search = {**public, "task": ex["task"]}
@@ -71,7 +88,7 @@ def main():
         cited = set(ex.get("evidence_refs") or [])
         same = None if reference is None else reference.get(ex["id"]) == packed
         mismatches += same is False
-        rows.append({"id": ex["id"], "task": ex["task"], "route": route, "packed": packed,
+        rows.append({"id": ex["id"], "task": ex["task"], "route": route, "source_route": source_route, "packed": packed,
                      "sources": sorted({x.get("source") for x in trace.get("required_inputs") or []}),
                      "cited_n": len(cited), "cited_packed_n": len(cited & parents),
                      "all_cited": all(c in parents for c in cited) if cited else None,
@@ -82,7 +99,9 @@ def main():
     with (out / "retrieval.jsonl").open("w", encoding="utf-8") as handle:
         for row in rows:
             handle.write(json.dumps(row) + "\n")
-    summary = {"mode": args.mode, "questions": len(rows), "seconds": round(time.time() - started),
+    summary = {"mode": args.mode, "source_policy": args.source_policy if args.mode == "sources" else None,
+               "source_predictions": str(args.source_predictions) if args.mode == "sources" else None,
+               "questions": len(rows), "seconds": round(time.time() - started),
                "reference": str(args.reference) if args.reference else None,
                "reference_mismatches": mismatches if reference is not None else None, "by_task": {}}
     for task in TASKS + ("ALL",):

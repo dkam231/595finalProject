@@ -32,10 +32,10 @@ cd -- "$SLURM_SUBMIT_DIR"
 mode="${1:-second-opinion}"
 [[ "$mode" == second-opinion || "$mode" == verify-all ]] || { printf 'Unknown mode: %s\n' "$mode" >&2; exit 2; }
 full_run="${FULL_RUN_ROOT:-$PWD/artifacts/runs/notask-full-y6wzt4qr}"
-# Each model's run sits in an array folder named after its Slurm job (all-array-<job>/<model>/run_0001).
+# Each model's run sits in an array folder named after its Slurm job (<system>-array-<job>/<model>/run_0001; system all, or baseline for a C1-only pilot).
 runs=()
 for model in qwen phi llama; do
-    found=("$full_run"/all-array-*/"$model"/run_0001)
+    found=("$full_run"/*-array-*/"$model"/run_0001)
     if (( ${#found[@]} != 1 )) || [[ ! -d "${found[0]}" ]]; then
         printf 'Expected exactly one %s run under %s, found: %s\n' "$model" "$full_run" "${found[*]}" >&2
         exit 2

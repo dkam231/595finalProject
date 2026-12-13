@@ -18,7 +18,7 @@ import zipfile
 
 PROJECT = Path(__file__).resolve().parents[2]
 MODELS = ("qwen", "phi", "llama")
-SYSTEMS = {"baseline": "C1", "multiagent": "C3"}
+SYSTEMS = {"baseline": "C1", "guard": "C2", "multiagent": "C3", "retry": "C4"}
 GRADERS = {"772b356a479f87fc": "qwen_judge", "20a8329849541bad": "xverify", "ab23a1e6379e2713": "consensus"}
 RUBRIC = "fintmm-judge-rubric-v2"
 

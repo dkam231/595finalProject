@@ -174,7 +174,7 @@ def write_csv(path: Path, rows: list[dict]) -> None:
 def load_results(cfg: dict, model: str = "all", examples: dict | None = None) -> list[dict]:
     base = Path(cfg["paths"]["artifacts"]) / "results"
     rows = []
-    for system in ("baseline", "multiagent"):
+    for system in ("baseline", "guard", "multiagent", "retry"):
         paths = sorted((base / system).glob(f"{'*' if model == 'all' else model}/*.jsonl"))
         for path in paths:
             # Resume may append a successful retry after an error: latest per example wins.
@@ -360,7 +360,7 @@ def report(cfg: dict, model: str = "all") -> list[dict]:
     if not path.exists():
         raise ValueError(f"Missing {path}. First run evaluate --model {model}.")
     with path.open(newline="") as stream:
-        rows = [r for r in csv.DictReader(stream) if r["system"] in {"baseline", "multiagent"}]
+        rows = [r for r in csv.DictReader(stream) if r["system"] in {"baseline", "guard", "multiagent", "retry"}]
     for r in rows:
         for k, v in list(r.items()):
             if k in {"exact_match", "answer_match", "assertion_eligible", "assertion_point", "correct", "complete_answer_point",

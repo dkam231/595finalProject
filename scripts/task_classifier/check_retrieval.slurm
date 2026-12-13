@@ -5,7 +5,7 @@
 #   sbatch --array=0-2 --export=ALL,CLASSIFIER=<classifier id> scripts/task_classifier/check_retrieval.slurm
 # Writes artifacts/task_classifier/<id>/retrieval_check/<mode>/{retrieval.jsonl,summary.json}.
 #SBATCH --job-name=595-retrieval-check
-#SBATCH --account=cse595f26_class
+#SBATCH --account=cse592f26_class  # CPU jobs go on the 592 account (user, 2026-12-08)
 #SBATCH --partition=standard
 #SBATCH --qos=class
 #SBATCH --nodes=1

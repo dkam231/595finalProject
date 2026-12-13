@@ -2,21 +2,35 @@
 
 ## 1. Project overview and current status
 
-This project compares two ways of answering financial questions with a frozen,
-local language model: a single answer and three specialist analyses combined
-by an aggregator. The same
-Qwen, Llama, or Phi checkpoint is used for every agent in a comparison. There is
-no training and no paid inference API.
+This project compares four ways of answering financial questions with a frozen, local language model over the
+same retrieved evidence:
 
-**Status (December 7, 2026).** All three models (Qwen3.5-4B, Phi-4-mini-instruct and
-Llama-3.2-3B-Instruct) have answered all 4,439 eligible FinTMMBench questions with both
-systems, and every answer has been graded. The project went through a series of full runs.
-Each one changes one thing, and each is compared with the run before it question by question.
-The latest graded run reaches 44.4% (C1) and 43.3% (C3) with Qwen. Section 19 summarizes
-what each run changed and what it fixed.
-[595_RESULTS.md](595_RESULTS.md) tells the whole story step by step, with costs and caveats.
-[RUN_HISTORY.md](RUN_HISTORY.md) lists every run and pilot, and
-[notebooks/final_results.ipynb](notebooks/final_results.ipynb) has the tables and figures.
+| System | What it does | ID in run folders |
+|---|---|---|
+| **C1** | One answer call. Qwen may ask for a calculator and gets a second call with the results, and any model gets one more call when Python finds a wrong arithmetic step in its answer. | `baseline` |
+| **C2** | C1 plus a hallucination guard: LettuceDetect checks the answer against the evidence, and a flagged answer is re-prompted with the unsupported spans, at most twice. | `guard` |
+| **C3** | A technical, a sentiment and a financial specialist, each consulted only when evidence of its type was retrieved, then one aggregator call. | `multiagent` |
+| **C4** | C1 plus one retry when an answer refuses although retrieval found every input the question needs. | `retry` |
+
+The same Qwen, Llama or Phi checkpoint is used for every call in a comparison. There is no training and no paid
+inference API.
+
+**Status (December 13, 2026): complete.** All three models (Qwen3.5-4B, Phi-4-mini-instruct and
+Llama-3.2-3B-Instruct) have answered all 4,439 eligible FinTMMBench questions with all four systems in one run,
+`sweep-full-CZIqVO3l`, and every answer has been graded. Final accuracy (consensus low, Section 19):
+
+| Model | C1 | C2 | C3 | C4 |
+|---|---|---|---|---|
+| Qwen | 49.3% | 48.4% | 46.7% | **49.7%** |
+| Phi | 36.0% | 35.1% | 35.3% | **39.4%** |
+| Llama | 25.4% | 25.2% | 25.8% | **31.4%** |
+
+C4 is the best system for every model. Neither the guard (C2) nor the specialists (C3) beat a single call.
+Section 19 has the full results, how each run got there, costs and conclusions.
+[595_RESULTS.md](595_RESULTS.md) has every table by topic, with caveats,
+[595_RESULTS_LOG.md](595_RESULTS_LOG.md) keeps the step-by-step log through Dec 10,
+[RUN_HISTORY.md](RUN_HISTORY.md) covers the early runs and pilots, and
+[notebooks/final_results.ipynb](notebooks/final_results.ipynb) has tables and figures for `calcrules`.
 
 Financial answers can contain correct arithmetic applied to the wrong period,
 unsupported sentiment claims, or invented evidence. We therefore measure answer
@@ -26,16 +40,18 @@ context limits, and inference cost visible.
 
 Research questions:
 
-1. Do specialist roles improve correctness and evidence support?
-2. Do their gains justify four generation calls?
-3. Do the gains depend on model family or financial task?
-4. How often do either architecture's responses abstain or fail?
+1. Do specialist roles (C3) answer more questions correctly than one call (C1)?
+2. Does checking answers against the evidence (C2), or a second look at refusals (C4), do better?
+3. Do the gains justify the extra calls?
+4. Do the gains depend on model family or financial task?
+5. How often do responses abstain or fail?
 
-These are hypotheses to test. HHEM independently scores saved outputs; its
-support score does not establish answer correctness. LettuceDetect and the
-guarded correction mode have been removed. C1 and C3 retain their existing IDs
-so historical baseline and multiagent paths remain recognizable. Source changes
-require a new numbered run; old run folders and results are preserved.
+HHEM independently scores saved outputs; its support score does not establish
+answer correctness. The systems keep their historical IDs (`baseline`,
+`multiagent`) so older run folders stay recognizable; C2 and C4 are `guard` and
+`retry`. An earlier LettuceDetect mode was removed in November; C2 is a new port
+of a teammate's guard (Section 8). Source changes require a new numbered run;
+old run folders and results are preserved.
 
 ## 2. High-level architecture
 
@@ -43,10 +59,14 @@ require a new numbered run; old run folders and results are preserved.
 flowchart LR
     Q[Question and temporal metadata] --> R[Shared initial evidence retrieval]
     R --> L[Same frozen local model]
-    L --> C1[C1 single agent]
+    L --> C1[C1 single call]
     L --> C3[C3 specialists and aggregator]
+    C1 --> C2[C2: C1 + LettuceDetect guard]
+    C1 --> C4[C4: C1 + retry on refusals]
     C1 --> E[Saved traces]
+    C2 --> E
     C3 --> E
+    C4 --> E
     E --> A[Graders: rules, Qwen judge, xVerify]
     G[Gold labels: evaluation only] --> A
     A --> H[Human review and reports]
@@ -85,18 +105,21 @@ parent/
     ├── data.py
     ├── retrieval.py
     ├── evidence_routing.py           # Which rows, dates and companies a question needs
-    ├── systems.py                    # C1 and C3 prompts and calls
+    ├── systems.py                    # C1-C4 prompts and calls; evidence table for C3 and C4
+    ├── guard.py                      # C2: LettuceDetect check and re-prompts
+    ├── calculator.py                 # Exact arithmetic for C1's calculator and arithmetic check
     ├── grading.py                    # Rules, Qwen judge, xVerify and consensus grading
     ├── assertions.py                 # Extracts the final answer and checks it against the reference
     ├── detectors.py
     ├── evaluation.py
     ├── utils.py
     ├── config.example.yaml            # Copy to config.yaml before running
-    ├── configs/                       # Settings of the published full runs (relative paths)
+    ├── configs/                       # Settings of the published full runs (relative paths); sweep-full.yaml is final
     ├── requirements.txt
     ├── README.md
-    ├── 595_RESULTS.md                 # Results, step by step
-    ├── RUN_HISTORY.md                 # Every run and pilot
+    ├── 595_RESULTS.md                 # Results by topic
+    ├── 595_RESULTS_LOG.md             # Results, step by step (through Dec 10)
+    ├── RUN_HISTORY.md                 # Early runs and pilots
     ├── RETRIEVAL_FIXES.md             # Evidence-gap analysis and the metric-bundles fix
     ├── baseline_summary.ipynb         # Walkthrough and saved baseline results
     ├── notebooks/final_results.ipynb  # Final graded results, tokens and latency (built from final_results.py)
@@ -109,7 +132,8 @@ parent/
     ├── scripts/monitor_progress.py    # Read-only live tqdm display for an existing run
     ├── .gitignore
     ├── tests/
-    │   └── test_pipeline.py
+    │   ├── test_pipeline.py
+    │   └── test_guard.py
     ├── data/                         # Created when preparing data
     │   ├── raw/
     │   │   ├── QA.json
@@ -131,14 +155,16 @@ parent/
         │   └── huggingface/          # Local HF runtime/module caches when used
         ├── results/
         │   ├── manifests/
-        │   ├── baseline/<model>/<cohort>.jsonl
-        │   ├── multiagent/<model>/<cohort>.jsonl
+        │   ├── baseline/<model>/<cohort>.jsonl     # C1
+        │   ├── guard/<model>/<cohort>.jsonl        # C2
+        │   ├── multiagent/<model>/<cohort>.jsonl   # C3
+        │   ├── retry/<model>/<cohort>.jsonl        # C4
         │   ├── unavailable_models.jsonl
         │   └── summaries/
         └── plots/
 ```
 
-The eight main modules deliberately keep related operations together:
+The main modules deliberately keep related operations together:
 
 | File | Important entry points | Inputs → outputs | Dependencies and consumers |
 |---|---|---|---|
@@ -148,7 +174,9 @@ The eight main modules deliberately keep related operations together:
 | `retrieval.py` | `eligible_document`, `format_evidence`, `Retriever` | Documents, company, cutoff, query → ranked eligible passages | Uses data/utils; common input to both systems |
 | `evidence_routing.py` | `route_evidence` (its route's `optional_slots` adds metric bundles) | Question text + metadata → required source types, companies, metrics and dates | Used by retrieval |
 | `grading.py` | Stages `freeze`, `grade`, `report`, `calibrate` | Saved answers + references → versioned verdicts per grader | Runs after generation; never reruns a model |
-| `systems.py` | `ResearchSystems`, `deterministic_findings`, `percent_change`, `claim_text` | Public example + shared evidence → C1/C3 trace | Uses model interface; no gold access |
+| `systems.py` | `ResearchSystems` (`baseline`, `guard`, `multiagent`, `retry`), `evidence_table`, `deterministic_findings` | Public example + shared evidence → C1–C4 trace | Uses model interface; no gold access |
+| `guard.py` | `guard_answer`, `LettuceDetector`, `detect`, `reprompt` | C1's answer + evidence → checked or re-prompted answer and a guard record | Used by `ResearchSystems.guard` (C2) |
+| `calculator.py` | `requested_calculations`, `run_calculations`, `check_steps` | Formulas or written arithmetic → exact results | Used by C1, C3's aggregator and the arithmetic check |
 | `detectors.py` | `detector_path`, `HHEMDetector` | Local checkpoint + claims/evidence → status/scores | HHEM only in evaluation |
 | `evaluation.py` | `score_answer`, `evaluate`, `paired_comparison`, `report` | Saved outputs + gold + optional labels → CSV, JSON, figures | Uses utils/systems; runs after generation |
 | `utils.py` | `load_config`, `financial_number`, `parse_answer`, JSONL helpers, `manifest` | Config/text/data → normalized values, hashes, persistent files | Shared infrastructure |
@@ -461,11 +489,11 @@ calculations to the question's reporting interval. The adapters do not implement
 an official train/test split; the selected benchmark subset is an evaluation set.
 Tune settings on a separately identified development subset, then freeze them.
 
-## 8. Single-agent pipeline (C1 / E0)
+## 8. Single-agent pipeline (C1 / E0) and its add-ons (C2, C4)
 
 `ResearchSystems.baseline()` uses the public example and the shared top-four
 retrieved passages. This is a **single-agent, shared retrieved-context baseline**.
-It has no detector or correction. It does not receive oracle evidence selected
+It has no hallucination detector (C2 adds one). It does not receive oracle evidence selected
 from answer reasoning. This explicit condition avoids claiming a no-retrieval
 baseline when source material actually comes from the common retriever.
 
@@ -483,6 +511,51 @@ falls back to plain text and is labeled accordingly. The original output,
 prompt, parsing status, token usage, finish reason, model path and latency are
 preserved. Reasoning models may need a larger output budget; truncation is not
 silently reported as a validated answer.
+
+### Calculator and arithmetic check (C1, since `arithfix`)
+
+Experiment flags take `true` or a list of model families. With `experiments.calculator: [qwen]`,
+Qwen's first call may return `{"calculations": [...]}` instead of an answer: formulas
+written with numbers from the evidence. `calculator.py` evaluates them exactly (it walks
+an allowlist of syntax and never calls `eval`), and a second call answers with the
+results. In the 300-question pilot Qwen used it on half the questions and gained 5.7
+points; Phi (0 of 300) and Llama (6 of 300) did not use it and lost 9–11 points to the
+extra instructions, so only Qwen gets it. With `experiments.arithmetic_check: true`,
+Python recomputes every `expression = result` step an answer writes out, and only an
+answer with a wrong step gets one more call, which shows the correct results.
+
+### C2: hallucination guard (`guard.py`)
+
+C2 ports a teammate's guard (version 3, branch `ollama-pipeline`) on top of the
+current C1. Attempt 1 is C1's answer. LettuceDetect
+(`lettucedect-base-modernbert-en-v1`, a ModernBERT token classifier, minimum
+confidence 0.5) marks spans of the answer field that the evidence does not support,
+after numbers and dates in every text are normalised to one format. A calculation
+check clears spans whose numbers are in the evidence or computed from it. A flagged
+answer is re-prompted with its own prompt, the previous answer and the unsupported
+spans, at most twice; the first retry that passes becomes the answer, otherwise
+attempt 1 stands. An answer with no readable final answer gets a format re-prompt;
+abstentions, cut-off answers and answers without evidence are not checked.
+
+Settings live under `experiments.guard` (`detector_path`, `min_confidence`,
+`max_retries`, and `device`, default `cpu`). Keep the detector on CPU: llama-server
+holds the GPU in exclusive-process mode, so a detector on the same GPU cannot start. On CPU it takes
+0.3–0.7 s per question. `main.py` loads the detector before generating, so a
+missing checkpoint fails the run at once.
+
+### C4: a second look at refusals
+
+C4 is C1 plus one more call when the answer is a refusal (by the rule grading uses)
+and retrieval reported no missing required input. The retry
+(`experiments.refusal_retry_table`, version 2) restates the packed evidence as a
+compact table (`systems.evidence_table`: one line per company and date, such as
+`Illumina, Inc. | 2022-03-03 (day) | closePrice 331.95 USD`), then the question and a
+"SECOND LOOK" note: retrieval found every required input, values in the question are
+given facts, compute ratios from their components, answer a Yes/No question from what
+the evidence shows, and say insufficient evidence only if a needed value is in
+neither the evidence nor the question. Version 1 (`experiments.refusal_retry`) showed
+the refused answer instead, and Phi gave the same answer again on 99.5% of its
+retries. Answers that are not retried are identical to C1's.
 
 ## 9. Optional independent HHEM evaluation
 
@@ -562,9 +635,22 @@ With the flag on, the aggregator is told that each specialist saw only its own t
 It is asked to answer from all of the evidence under C1's rules, still using the
 reports to cross-check facts and calculations, which is where C3 beats C1. Only the
 aggregator prompt changes, so C1 and specialist calls replay from the generation
-cache. The flag is off by default, so earlier runs are unchanged. Its full run,
-`aggdirect-full-Db7xrzM5`, was submitted on Dec 6. `scripts/analysis/c3_vs_c1.py`
+cache. The flag is off by default, so earlier runs are unchanged. In its full run,
+`aggdirect-full-Db7xrzM5`, Qwen's C3 gained 0.9 points (56 gained, 18 lost;
+p < 0.001), and Phi's and Llama's did not change. `scripts/analysis/c3_vs_c1.py`
 reproduces the diagnosis for any graded run.
+
+**Specialist prompt (`experiments.specialist_direct_answers: [qwen, phi]`).** The
+specialists were asked to "identify what evidence would resolve the question", and
+Phi's hedged; the aggregator copied them. With the flag, specialists answer under C1's
+rules. Phi's C3 gained 6.3 points and Qwen's 1.5 in `c4retry-full-buW1X2E9`; Llama's
+300-question pilot lost 4.3, so Llama keeps the old prompt.
+
+**Aggregator evidence table (`experiments.aggregator_evidence_table`).** The
+aggregator also gets C4's evidence table after the specialist reports, with a note
+that a specialist reporting a value missing saw only its own evidence type. In the
+C1–C4 sweep it lifted Qwen's C3 by 1.2 points (75 gained, 22 lost; p < 0.001),
+mostly on MultiPriceTable, and left Phi and Llama unchanged.
 
 Illustration only: for a question about ACME's price movement and news, the
 technical agent reports supported price endpoints, the sentiment agent summarizes
@@ -627,11 +713,11 @@ the same initial evidence pool.
 
 ## 12. Experiment methodology
 
-| Model checkpoint | E0 / baseline | E2 / multiagent |
-|---|---|---|
-| Qwen3.5-4B Q4_K_M (thinking off) | Full runs complete (Section 19) | Full runs complete (Section 19) |
-| Llama-3.2-3B-Instruct Q4_K_M | Full runs complete | Full runs complete |
-| Phi-4-mini-instruct Q4_K_M (reasoning variant until `routing-full-bw4trdi4`) | Full runs complete | Full runs complete |
+| Model checkpoint | C1 `baseline` | C2 `guard` | C3 `multiagent` | C4 `retry` |
+|---|---|---|---|---|
+| Qwen3.5-4B Q4_K_M (thinking off) | Complete (Section 19) | Complete | Complete | Complete |
+| Llama-3.2-3B-Instruct Q4_K_M | Complete | Complete | Complete | Complete |
+| Phi-4-mini-instruct Q4_K_M (reasoning variant until `routing-full-bw4trdi4`) | Complete | Complete | Complete | Complete |
 
 Controls are the base weights, question subset, initial evidence, seed, answer
 format, generation limits and evaluator. Examples are sorted by a hash of seed
@@ -786,6 +872,8 @@ python main.py index
 python main.py smoke --model qwen --limit 10
 python main.py run --model qwen --system baseline --limit 100
 python main.py run --model qwen --system multiagent --limit 100
+python main.py run --model qwen --system guard --limit 100
+python main.py run --model qwen --system retry --limit 100
 python main.py run --model qwen --system all --limit 100
 python main.py evaluate --model qwen
 python main.py report --model qwen
@@ -807,7 +895,7 @@ only; `evaluate` and `report` are separate steps for expanded experiments.
 | `--output PATH` | All commands | Change artifacts root; data/model roots still come from config |
 | `--limit N` | run, smoke | Stable prefix of selected records, including exclusions |
 | `--model` | run, smoke, evaluate, report | qwen, llama, phi, all |
-| `--system` | run, smoke | baseline, multiagent, all |
+| `--system` | run, smoke | baseline, guard, multiagent, retry, all |
 | `--download` | prepare only | Explicit official data download |
 | `--no-cache` | run, smoke | Bypass generation cache and existing-result resumption |
 | `--retry-errors` | run, smoke | Retry incomplete/unavailable rows when resuming |
@@ -816,8 +904,9 @@ only; `evaluate` and `report` are separate steps for expanded experiments.
 `report --model qwen` reads `evaluation-qwen.csv`; `report` without `--model`
 reads `evaluation-all.csv`. Use the same model selector in evaluate and report.
 Missing base-model families in `--model all` are explicitly logged; a requested
-single missing family produces an error. The removed guarded mode is rejected
-by the CLI; --system all selects baseline and multiagent only.
+single missing family produces an error. `--system all` runs the systems listed in
+`experiments.systems` (the C1–C4 sweep lists all four), and baseline and multiagent
+when that list is not set.
 
 ## 15. Outputs, caching and failure inspection
 
@@ -980,49 +1069,162 @@ Measured limits from the full runs:
 - **Answering more questions can mean more wrong answers.** Calculation rules lowered
   refusals but also precision (right among answered), for example Qwen C1 63.6% → 58.7%.
 
-The unit/contract suite has 134 tests (synthetic data and mocked inference).
+The unit/contract suite has 204 tests (synthetic data and mocked inference).
 
 ## 19. Results and conclusions
 
 **Accuracy** below is the share of all 4,439 eligible questions answered correctly under
 the consensus grader's low end. An answer counts as correct when the rules accept it, or
 when the Qwen judge and xVerify both do. Refusals and cut-off answers count as wrong.
-Results under each grader separately are in [595_RESULTS.md](595_RESULTS.md).
+\* marks p < 0.05 on an exact McNemar test against C1 on the same questions.
+[595_RESULTS.md](595_RESULTS.md) has every table by model and question type.
 
-### What each full run changed
+### Final results: the C1–C4 sweep
+
+All four systems in one run, `sweep-full-CZIqVO3l` (settings in
+[configs/sweep-full.yaml](configs/sweep-full.yaml)). Brackets show the change from C1 in points.
+
+| Model | C1 | C2 | C3 | C4 |
+|---|---|---|---|---|
+| Qwen | 49.3% | 48.4% (−0.9\*) | 46.7% (−2.6\*) | **49.7%** (+0.4\*) |
+| Phi | 36.0% | 35.1% (−0.9\*) | 35.3% (−0.7) | **39.4%** (+3.4\*) |
+| Llama | 25.4% | 25.2% (−0.2) | 25.8% (+0.4) | **31.4%** (+5.9\*) |
+| Mean | 36.9% | 36.2% | 35.9% | **40.1%** |
+
+The sweep's C1 answers are byte-identical to `arithfix-full-rGwXLa5A`'s and its C4 answers to
+`c4table-full-7WosVUqx`'s (0 differences in 13,317 answers each), because calls an earlier run already made
+replay from its generation cache. Only C2 and the C3 aggregator are new generations.
+
+Under each grader separately (C1 / C2 / C3 / C4, %):
+
+| Model | Qwen judge | xVerify | Consensus high |
+|---|---|---|---|
+| Qwen | 57.5 / 55.8 / 52.1 / **57.9** | 49.8 / 49.0 / 47.2 / **50.2** | 58.5 / 56.9 / 52.9 / **58.9** |
+| Phi | 47.6 / 45.7 / 42.8 / **51.2** | 36.7 / 35.9 / 36.2 / **40.1** | 48.5 / 46.7 / 43.8 / **52.2** |
+| Llama | 30.0 / 29.7 / 32.3 / **36.5** | 26.6 / 26.4 / 27.0 / **32.6** | 31.6 / 31.4 / 33.8 / **38.4** |
+
+By question type, three models pooled:
+
+| Type | Answers | C1 | C2 | C3 | C4 |
+|---|---|---|---|---|---|
+| FinancialTable | 4,680 | 37.2% | 36.1%\* | 35.5%\* | 38.5%\* |
+| StockPrice | 3,567 | 33.3% | 32.5%\* | 31.0%\* | 37.1%\* |
+| NewsSentiment | 2,913 | 42.8% | 42.9% | 46.5%\* | 49.0%\* |
+| NewsEvent | 1,275 | 41.8% | 41.3%\* | 39.9%\* | 42.8%\* |
+| MultiPriceTable | 882 | 23.5% | 22.8% | 17.5%\* | 27.6%\* |
+
+Where answers go (% of questions; precision is right among answered):
+
+| Model | System | Right | Graders disagree | Wrong | Refused | Cut off | Precision |
+|---|---|---|---|---|---|---|---|
+| Qwen | C1 | 49.3 | 9.2 | 29.2 | 12.1 | 0.3 | 56.2 |
+| Qwen | C2 | 48.4 | 8.5 | 27.5 | 15.4 | 0.2 | 57.4 |
+| Qwen | C3 | 46.7 | 6.2 | 23.1 | 23.6 | 0.4 | 61.4 |
+| Qwen | C4 | 49.7 | 9.3 | 29.4 | 11.4 | 0.3 | 56.2 |
+| Phi | C1 | 36.0 | 12.5 | 26.6 | 24.3 | 0.6 | 47.9 |
+| Phi | C2 | 35.1 | 11.6 | 24.0 | 28.7 | 0.6 | 49.6 |
+| Phi | C3 | 35.3 | 8.5 | 23.4 | 32.3 | 0.5 | 52.6 |
+| Phi | C4 | 39.4 | 12.8 | 28.8 | 18.2 | 0.8 | 48.6 |
+| Llama | C1 | 25.4 | 6.2 | 24.3 | 38.3 | 5.8 | 45.4 |
+| Llama | C2 | 25.2 | 6.1 | 23.7 | 41.6 | 3.4 | 45.8 |
+| Llama | C3 | 25.8 | 8.0 | 23.0 | 39.9 | 3.2 | 45.4 |
+| Llama | C4 | 31.4 | 7.0 | 34.5 | 19.6 | 7.5 | 43.0 |
+
+What the guard (C2) did:
+
+| | Qwen | Phi | Llama |
+|---|---|---|---|
+| Re-prompted (flagged, or no readable answer) | 14.6% | 12.7% | 15.2% |
+| A retry passed: final answer changed | 6.2% | 7.3% | 6.7% |
+| Questions gained / lost against C1 | 7 / 46 | 9 / 49 | 16 / 24 |
+| Refused, C1 → C2 | 12.1% → 15.4% | 24.3% → 28.7% | 38.3% → 41.6% |
+
+Of the 899 answers the guard changed, 487 became refusals (77 of them had been right), and 32 became right.
+
+Cost per completed question:
+
+| Model | Calls, C1 / C2 / C3 / C4 | Tokens, C1 / C2 / C3 / C4 | Model seconds, C1 / C2 / C3 / C4 |
+|---|---|---|---|
+| Qwen | 1.51 / 1.75 / 2.27 / 1.57 | 2,886 / 3,427 / 6,036 / 3,009 | 4.2 / 5.1 / 8.8 / 4.4 |
+| Phi | 1.08 / 1.27 / 2.11 / 1.22 | 1,651 / 1,923 / 4,136 / 1,934 | 2.1 / 2.4 / 3.8 / 2.4 |
+| Llama | 1.09 / 1.34 / 2.14 / 1.40 | 1,867 / 2,362 / 4,834 / 2,875 | 2.6 / 3.5 / 5.8 / 4.7 |
+
+C2 also spends 0.3–0.7 s of CPU detector time per question.
+
+**Goals.** After `arithfix` we set a goal for every model and system: accuracy at least 6% higher, relative, than
+in `aggdirect`. C2 and C4 are measured against C1's goal.
+
+| Model | C1/C2/C4 goal | C1 | C2 | C4 | C3 goal | C3 |
+|---|---|---|---|---|---|---|
+| Qwen | 47.1% | 49.3% (met) | 48.4% (met) | 49.7% (met) | 46.9% | 46.7% (missed by 0.2) |
+| Phi | 37.9% | 36.0% (missed) | 35.1% (missed) | 39.4% (met) | 30.5% | 35.3% (met) |
+| Llama | 26.7% | 25.4% (missed) | 25.2% (missed) | 31.4% (met) | 27.5% | 25.8% (missed) |
+
+### How the runs got here
 
 | Run | What changed, in plain English | What it fixed | Qwen C1 / C3 | Phi C1 / C3 | Llama C1 / C3 |
 |---|---|---|---|---|---|
-| `routing-full-bw4trdi4` | First complete C1 vs C3 comparison. Models were told each question's benchmark category, and Qwen's slow "thinking" mode was on. | Nothing: the category is a hint a real system would not have, so this run is **not a fair test** and is not compared. | 28.3 / 33.5* | 34.9 / 33.5 | 22.0 / 22.8 |
+| `routing-full-bw4trdi4` | First complete C1 vs C3 comparison. Models were told each question's benchmark category, and Qwen's slow "thinking" mode was on. | Nothing: the category is a hint a real system would not have, so this run is **not a fair test** and is not compared. | 28.3 / 33.5\* | 34.9 / 33.5 | 22.0 / 22.8 |
 | `notask-full-y6wzt4qr` | Removed the category from prompts and retrieval. Thinking off for every model; Phi switched to its instruct version. | Fairness and speed. This is the honest starting point. | 36.6 / 35.3 | 29.9 / 24.3 | 20.6 / 20.7 |
 | `taskclf-full-4jjdhaa8` | A small classifier guesses the question type from its wording, only to decide where to search (news, prices or financial tables). | Searches in the wrong place, mostly on news-event questions (+8 to +15 points there). | 38.0 / 36.3 | 30.8 / 25.1 | 22.2 / 22.9 |
 | `calcrules-full-SjCv7juX` | Prompt rules: numbers stated in the question are facts, and standard formulas for market cap, P/E, P/S, P/B and dividend yield. | Refusals on questions such as "assume 1 billion shares", where models said the number "was not in the evidence". The biggest single gain, though some former refusals became wrong answers. | 43.7 / 42.5 | 35.3 / 28.1 | 25.3 / 25.6 |
-| `bundles-full-g19sLgKl` | Retrieval also packs the rows a calculation needs (`retrieval.metric_bundles`). | Missing rows on financial-table questions. Questions with every cited document rose from 64% to 67%, but the gain was small: those are hard multi-step calculations. | **44.4 / 43.3** | **35.8 / 28.7** | **25.2 / 26.0** |
-| `aggdirect-full-Db7xrzM5` | C3's aggregator answers from all the evidence instead of repeating specialists that each saw only part of it (Section 10). | C3 refusing questions that C1 answers correctly, mostly ones that need prices and financials together. | submitted Dec 6, results pending | | |
+| `bundles-full-g19sLgKl` | Retrieval also packs the rows a calculation needs (`retrieval.metric_bundles`). | Missing rows on financial-table questions. Questions with every cited document rose from 64% to 67%, but the gain was small: those are hard multi-step calculations. | 44.4 / 43.3 | 35.8 / 28.7 | 25.2 / 26.0 |
+| `aggdirect-full-Db7xrzM5` | C3's aggregator answers from all the evidence instead of repeating specialists that each saw only part of it (Section 10). | C3 refusing multi-source questions that C1 answers correctly: Qwen C3 +0.9; Phi and Llama unchanged. | 44.4 / 44.2 | 35.8 / 28.8 | 25.2 / 25.9 |
+| `arithfix-full-rGwXLa5A` | Calculator for Qwen (C1 and C3's aggregator); Python rechecks written arithmetic for all models (Section 8). | Arithmetic slips: Qwen C1 +4.9 points; the others barely move. | 49.3 / 44.0 | 36.0 / 29.2 | 25.4 / 25.8 |
+| `c4retry-full-buW1X2E9` | C4 v1: one retry for refusals when retrieval found every input. Specialists answer under C1's rules (Qwen, Phi). | Refusals of answerable questions (Llama +2.4 with C4); Phi's hedged news answers in C3 (+6.3). | 50.2 (C4) / 45.5 | 36.0 (C4) / 35.5 | 27.8 (C4) / 25.8 |
+| `c4table-full-7WosVUqx` | C4 v2: the retry shows an evidence table instead of the refused answer. | Phi copying its refused answer: Phi C4 +3.4, Llama C4 +3.6 over v1. | 49.7 (C4) / 45.5 | 39.4 (C4) / 35.5 | 31.4 (C4) / 25.8 |
+| `sweep-full-CZIqVO3l` | All four systems in one run: adds C2 (LettuceDetect guard) and gives C3's aggregator the evidence table. | Qwen's C3 +1.2 from the table. C2 lowers accuracy (see above). | **49.3 / 46.7** | **36.0 / 35.3** | **25.4 / 25.8** |
 
-\* Qwen C3 in the first run covers only the 2,019 questions answered before that run was stopped.
+\* Qwen C3 in the first run covers only the 2,019 questions answered before that run was stopped. In the
+`c4retry` and `c4table` rows the C1 columns show C4; C1 itself stays `arithfix`'s.
 
-Every run after `notask-full` changes one thing and is compared with the run before it
+Every run after `notask-full` changes one thing per system and is compared with the run before it
 on the same questions, with exact McNemar tests (`scripts/analysis/compare_graded_runs.py`).
-The calcrules gain is significant in all six model × system cells. The bundles gain is
-significant in five; Llama C1 is flat.
+Calls a change does not touch replay from the previous run's generation cache, so every answer it
+does not touch is byte-identical, and each comparison checked this. Two sweep attempts failed before
+the final one: in `sweep-full-7wTn44rF` C2's detector could not open the GPU (fixed by running it on
+CPU), and the first submission of `sweep-full-CZIqVO3l` died in a home-filesystem outage on the
+compute nodes and was resubmitted unchanged.
 
-### Conclusions so far
+### Conclusions
 
-1. **Specialists do not beat a single call overall.** C3 trails C1 for Qwen (−1.1 points)
-   and Phi (−7.1), and is slightly ahead for Llama (+0.8). C3 wins where its aggregator
-   redoes a calculation, and loses where it repeats a specialist's refusal or hedge.
-2. **The extra calls are not worth it yet.** C3 makes about twice the calls, spends about
-   2.4× the tokens, and takes about twice the GPU time of C1.
-3. **The model matters more than the architecture.** Qwen leads Phi by about 9 points and
-   Llama by about 19 under C1. Phi loses the most under C3, mostly through hedged news-sentiment answers.
-4. **Refusals are the largest loss.** In the bundles run, refusals are 23% (C1) and 31% (C3) of Qwen's answers and
-   38% / 41% of Llama's. Even with every cited document retrieved, Qwen C1 is right only 52% of the time.
+1. **A second look at refusals (C4) is the only add-on that helps.** It is the most accurate system
+   for every model and under every grader (+0.4, +3.4 and +5.9 points), loses no question C1 gets
+   right, and costs 0.06–0.31 extra calls per question. It helps most where models refuse most:
+   Llama refuses 38% of questions in C1 and 20% in C4.
+2. **Specialists do not beat a single call.** C3 trails C1 for Qwen (−2.6) and Phi (−0.7) and is
+   level for Llama (+0.4, not significant), for 1.5–2× the calls and 2.1–2.6× the tokens. Each
+   specialist sees one source type, so questions that need prices and statements together lose most
+   (MultiPriceTable −6.0 points pooled).
+3. **The hallucination guard (C2) makes models more cautious, not more accurate.** It re-prompts
+   13–15% of answers; over half of the answers it changes become refusals. Precision rises 0.4–1.7
+   points, but accuracy falls for every model, for 0.19–0.25 extra calls per question.
+4. **The model matters more than the architecture.** Under C1, Qwen leads Phi by 13 points and
+   Llama by 24; the best add-on moves any model by at most 6.
+5. **Refusals were the largest loss throughout.** Prompt rules, the calculator and C4 together cut
+   Qwen's refusals from 40.0% (`taskclf`, C1) to 11.4% (C4).
+6. **Part of some gains comes from the benchmark.** Every Yes/No NewsSentiment reference is "Yes",
+   so any change that turns refusals or hedged answers into Yes/No answers gains there (part of
+   Llama's C4 gain and Phi's C3 gain). No prompt favours Yes, and every question stays in the
+   denominator.
+
+### Reproducing the tables
+
+```bash
+python scripts/analysis/sweep_report.py --run sweep-full-CZIqVO3l          # C1-C4 tables, costs, C2 outcomes
+python scripts/analysis/compare_graded_runs.py --control arithfix-full-rGwXLa5A --treatment sweep-full-CZIqVO3l
+python scripts/analysis/compare_graded_runs.py --control c4table-full-7WosVUqx --treatment sweep-full-CZIqVO3l \
+    --map-a baseline=retry multiagent=multiagent --map-b retry=retry multiagent=multiagent
+```
+
+Each writes CSV tables to `artifacts/analysis/` and streams the grading files, so it runs on a login
+node in under a minute.
 
 The results notebook currently shows `calcrules-full-SjCv7juX`, with settings in
 [configs/calcrules-full.yaml](configs/calcrules-full.yaml). The other published run settings are
-[configs/bundles-full.yaml](configs/bundles-full.yaml) and
-[configs/aggdirect-full.yaml](configs/aggdirect-full.yaml). Rebuild the notebook for another run with
+[configs/bundles-full.yaml](configs/bundles-full.yaml), [configs/aggdirect-full.yaml](configs/aggdirect-full.yaml)
+and [configs/sweep-full.yaml](configs/sweep-full.yaml); every run's exact settings and source are in
+`artifacts/runs/<run>/source/`. Rebuild the notebook for another run with
 `FIN_RUN=<run> python scripts/build_results_notebook.py --execute`. It overwrites
 `artifacts/analysis/final/`, so copy that folder first.
 

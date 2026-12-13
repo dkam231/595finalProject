@@ -6,7 +6,7 @@
 #   sbatch --array=0-1 --time=02:30:00 --mem=24G scripts/task_classifier/train.slurm compare
 # EXAMPLES selects the prepared examples (default: the data the full runs use).
 #SBATCH --job-name=595-task-classifier
-#SBATCH --account=cse595f26_class
+#SBATCH --account=cse592f26_class  # CPU jobs go on the 592 account (user, 2026-12-08)
 #SBATCH --partition=standard
 #SBATCH --qos=class
 #SBATCH --nodes=1

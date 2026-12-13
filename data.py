@@ -394,3 +394,57 @@ def retrieval_input(public: dict, prediction: dict, min_confidence: float) -> tu
     record = {"predicted": prediction["task"], "confidence": float(prediction["confidence"]),
               "min_confidence": min_confidence, "used": used}
     return ({**public, "task": prediction["task"]} if used else public), record
+
+
+# experiments.retrieval_source_predictions: a classifier (scripts/task_classifier/train_source_classifier.py)
+# predicts which sources a question needs: one of the three source types, or multi (prices + financial
+# statements, the only mix the benchmark cites). A single-source class routes exactly as the matching task type
+# does; multi searches both sources whatever the wording says.
+SOURCE_CLASSES = {"technical": ("technical",), "financial": ("financial",), "sentiment": ("sentiment",),
+                  "multi": ("technical", "financial")}
+SOURCE_CLASS_TASK = {"technical": "StockPrice", "financial": "FinancialTable", "sentiment": "NewsSentiment"}
+SOURCE_POLICIES = ("replace", "union")
+
+
+def load_source_predictions(path: str | Path) -> dict[str, dict]:
+    """Held-out source-class predictions from scripts/task_classifier, keyed by example id."""
+    predictions = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if (row.get("source_class") not in SOURCE_CLASSES
+                or not 0.0 <= float(row.get("confidence", -1)) <= 1.0):
+            raise ValueError(f"Malformed source prediction in {path}: {line[:200]}")
+        predictions[row["id"]] = row
+    if not predictions:
+        raise ValueError(f"No source predictions in {path}")
+    return predictions
+
+
+def source_retrieval_input(public: dict, search: dict, prediction: dict, min_confidence: float,
+                           policy: str) -> tuple[dict, dict]:
+    """Route retrieval by a predicted source class; the prompt input (public) is never modified.
+
+    replace: the source class alone routes retrieval (a single class as its task type, multi as both sources);
+    any task prediction in search is dropped. union: search (routed by the task classifier, if any) is kept
+    and a multi prediction adds both sources. A prediction below min_confidence leaves search unchanged.
+    """
+    if policy not in SOURCE_POLICIES:
+        raise ValueError(f"retrieval_source_policy must be one of {SOURCE_POLICIES}, not {policy!r}")
+    if "task" in public:
+        raise ValueError("Predicted-source routing requires an inference input without the task label")
+    if prediction.get("dataset_version") != public.get("dataset_version"):
+        raise ValueError(f"Source prediction for {public.get('id')} is for another dataset version")
+    source_class = prediction["source_class"]
+    used = float(prediction["confidence"]) >= min_confidence
+    record = {"predicted": source_class, "confidence": float(prediction["confidence"]),
+              "min_confidence": min_confidence, "policy": policy, "used": used}
+    if not used:
+        return search, record
+    if source_class == "multi":
+        base = {k: v for k, v in search.items() if k != "task"} if policy == "replace" else search
+        return {**base, "sources": list(SOURCE_CLASSES["multi"])}, record
+    if policy == "union":
+        return search, record
+    return {**{k: v for k, v in search.items() if k != "task"}, "task": SOURCE_CLASS_TASK[source_class]}, record
